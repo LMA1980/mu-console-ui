@@ -85,7 +85,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mu-console-data"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-data.git?branch=main#59d25565569473c44a6af903e1d3205afb1034f2"
+source = "git+https://github.com/LMA1980/mu-console-data.git?branch=main#49e3ccf68369e51a949f890d4cd8ebd991bce4c1"
 dependencies = [
  "js-sys",
  "mu-console-protocol",
@@ -99,7 +99,7 @@ dependencies = [
 [[package]]
 name = "mu-console-layout"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-layout.git?branch=main#ef76485bb5ab18ae39eeca00aef7ff951bf58541"
+source = "git+https://github.com/LMA1980/mu-console-layout.git?branch=main#c9c79fd90102c56c41a396829ea28adbfed644e9"
 dependencies = [
  "mu-console-protocol",
  "mu-console-theme",
@@ -108,7 +108,7 @@ dependencies = [
 [[package]]
 name = "mu-console-protocol"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-protocol.git?branch=main#d1a4d51c10e267265d5393e9eba1605f4c99ee7b"
+source = "git+https://github.com/LMA1980/mu-console-protocol.git?branch=main#424810225b99e5a2d28e2a169ceb14604bf5b8a9"
 dependencies = [
  "postcard",
  "serde",
@@ -117,7 +117,7 @@ dependencies = [
 [[package]]
 name = "mu-console-theme"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-theme.git?branch=main#8d585c956c26514b3b15fc53bff8c809d5671c47"
+source = "git+https://github.com/LMA1980/mu-console-theme.git?branch=main#ac83934d0b682df4dc230f4c4810397a67e45f74"
 
 [[package]]
 name = "mu-console-ui"

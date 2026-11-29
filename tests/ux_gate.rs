@@ -454,14 +454,32 @@ fn u5_trainway_lanes_failure_risk_confirm_restart_and_one_click_resume() {
             base_ref: "main".into(),
             fork_stage: 1,
             pr_state: PrState::Open,
+            pr_number: Some(100 + i),
             last_job: None,
             phase: SidingPhase::Active,
+            live: true,
+            push_count: 2,
+            updated_at_ms: 1_000,
         }));
     }
     let patch_bytes = Engine::encode_event(&DataEvent::Patch(branch_deltas)).expect("encode");
     st_sub.on_worker_frame(&patch_bytes);
     let html_sub = render_console(&st_sub, Viewport::new(1512.0, 860.0), SafeArea::ZERO);
     assert!(html_sub.contains("CI Pipeline Trainway"));
+    assert!(html_sub.contains("X: Step | Y: Node | Z: Branch"));
+    assert!(html_sub.contains("PR #44 OPEN"));
+    assert!(html_sub.contains("Upstream push cadence"));
+    // Live Branches default omits feat/prev-merged until c5-scope:all is toggled.
+    assert!(!html_sub.contains("feat/prev-merged"));
+    assert!(st_sub.activate_target("c5-scope:all").is_empty());
+    let html_with_merged = render_console(&st_sub, Viewport::new(1512.0, 860.0), SafeArea::ZERO);
+    assert!(html_with_merged.contains("feat/prev-merged"));
+    assert!(html_with_merged.contains("PR #41 MERGED"));
+    assert!(html_with_merged.contains(r#"data-connector="merge""#));
+    assert_eq!(
+        st_sub.activate_target("c5-track-feat/a"),
+        vec![UiCommand::SelectJob { job_id: 1_234 }]
+    );
 
     let mut st_fail = state_for_scenario(
         Scenario::StageFailure,
