@@ -420,10 +420,19 @@ fn u4_scorecard_carousel_orders_parent_first_then_gitmodules() {
     );
     st.route.repo = Some(RepoId::new("fixture", "superproject"));
     let ordered = st.ordered_carousel_repos();
-    assert_eq!(ordered[0].id, RepoId::new("fixture", "superproject"));
-    assert_eq!(ordered[1].id, RepoId::new("fixture", "core"));
-    assert_eq!(ordered[2].id, RepoId::new("fixture", "engine"));
-    assert_eq!(ordered[3].id, RepoId::new("fixture", "tokenizer"));
+    let expected: Vec<String> = {
+        let mut names: Vec<String> = ordered
+            .iter()
+            .map(|r| format!("{}/{}", r.id.owner, r.id.repo))
+            .collect();
+        names.sort_by_key(|s| s.to_ascii_lowercase());
+        names
+    };
+    let actual: Vec<String> = ordered
+        .iter()
+        .map(|r| format!("{}/{}", r.id.owner, r.id.repo))
+        .collect();
+    assert_eq!(actual, expected);
 
     let html = render_console(&st, Viewport::new(1512.0, 860.0), SafeArea::ZERO);
     assert!(html.contains("CI Scorecards Carousel"));

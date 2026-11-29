@@ -99,14 +99,14 @@ pub const RENEW_ROLE_PASSKEY_BTN: &str = "Renew +15m (Passkey)";
 pub const RENEW_BANNER_TITLE: &str = "Role renewal available";
 
 /// Dashboard (`Overview`) section headings and operational status copy.
-pub const DASH_APPLICATIONS_TITLE: &str = "Applications";
-pub const DASH_APPLICATIONS_MATRIX_TITLE: &str = "Application Status";
+pub const DASH_APPLICATIONS_TITLE: &str = "Services";
+pub const DASH_APPLICATIONS_MATRIX_TITLE: &str = "Service Status";
 pub const DASH_FLEET_TITLE: &str = "Fleet";
 pub const DASH_FLEET_TABLE_TITLE: &str = "Cluster Host Nodes";
 pub const DASH_NEEDS_ATTENTION_TITLE: &str = "Needs Attention";
-pub const DASH_DEGRADED_ANON_TITLE: &str = "Degraded Application Status";
-pub const DASH_NOMINAL_TITLE: &str = "All Applications Nominal";
-pub const DASH_ROLLUP_MESSAGE: &str = "Operational status across platform applications.";
+pub const DASH_DEGRADED_ANON_TITLE: &str = "Degraded Service Status";
+pub const DASH_NOMINAL_TITLE: &str = "All Services Nominal";
+pub const DASH_ROLLUP_MESSAGE: &str = "Operational status across platform services.";
 pub const NO_FLEET_NODES: &str = "No cluster host nodes reported.";
 
 /// User profile modal tab labels.
@@ -135,12 +135,12 @@ pub const fn area_tab_label(area: Area) -> &'static str {
 #[must_use]
 pub const fn filter_placeholder_for_area(area: Area) -> &'static str {
     match area {
-        Area::Dashboard => "Filter alerts and subsystems...",
+        Area::Dashboard => "Filter services or alerts...",
         Area::Ci => "Filter repos, branches, jobs, or nodes...",
         Area::Cd => "Filter release runs or ecosystems...",
-        Area::AbDeploy => "Filter A|B deployments, slots, or leases...",
+        Area::AbDeploy => "Filter applications, slots, or leases...",
         Area::Repository => "Filter packages, taints, or digests...",
-        Area::Observability => "Filter traces, services, problems, or logs...",
+        Area::Observability => "Filter traces, applications, problems, or logs...",
         Area::ModelRunner => "Filter models or VPN peers...",
         Area::Platform => "Filter users, invites, roles, or folios...",
     }
@@ -150,12 +150,12 @@ fn dashboard_filter_placeholder(auth: &AuthState) -> &'static str {
     let has_ci_or_obs = auth.can_access_area(Area::Ci) || auth.can_access_area(Area::Observability);
     if auth.status == AuthStatus::Active && has_ci_or_obs {
         if auth.has_policy("ci:nodes.read") {
-            "Filter applications, nodes, or alerts..."
+            "Filter services, nodes, or alerts..."
         } else {
-            "Filter applications or alerts..."
+            "Filter services or alerts..."
         }
     } else {
-        "Filter applications..."
+        "Filter services..."
     }
 }
 
@@ -194,13 +194,15 @@ pub fn filter_placeholder_for_view(
         SubView::Cd(CdSubView::Runs) => "Filter release runs, repos, or ecosystems...",
         SubView::Cd(CdSubView::Pipelines) => "Filter CD runs, steps, or states...",
         SubView::AbDeploy(AbDeploySubView::IntegrationGate) => {
-            "Filter gate tests, status, or logs..."
+            "Filter application gate tests, status, or logs..."
         }
         SubView::AbDeploy(AbDeploySubView::DeploymentsSlots) => {
-            "Filter slots, target nodes, or digests..."
+            "Filter application slots, target nodes, or digests..."
         }
-        SubView::AbDeploy(AbDeploySubView::GateTestLogs) => "Filter gate test log lines...",
-        SubView::AbDeploy(AbDeploySubView::ActiveLeases) => "Filter services, slots, or leases...",
+        SubView::AbDeploy(AbDeploySubView::GateTestLogs) => "Filter application gate test logs...",
+        SubView::AbDeploy(AbDeploySubView::ActiveLeases) => {
+            "Filter applications, slots, or leases..."
+        }
         SubView::Repository(RepositorySubView::Packages) => {
             "Filter packages, ecosystems, digests, or status..."
         }
@@ -209,23 +211,23 @@ pub fn filter_placeholder_for_view(
         }
         SubView::Repository(RepositorySubView::CasHealth) => "Filter CAS health metrics...",
         SubView::Observability(ObservabilitySubView::Smartscape) => {
-            "Filter services, hosts, processes, or layers..."
+            "Filter applications, hosts, processes, or layers..."
         }
         SubView::Observability(ObservabilitySubView::PurePath) => {
-            "Filter trace IDs or root services..."
+            "Filter trace IDs or root applications..."
         }
         SubView::Observability(ObservabilitySubView::ProblemsSlos) => {
             "Filter problems, entities, or severities..."
         }
         SubView::Observability(ObservabilitySubView::Logs) => {
-            "Filter log messages, services, or trace IDs..."
+            "Filter log messages, applications, or trace IDs..."
         }
         SubView::Observability(ObservabilitySubView::Metrics) => {
-            "Filter services, hardware classes, or traces..."
+            "Filter applications, hardware classes, or traces..."
         }
         SubView::Observability(ObservabilitySubView::DataStore) => "Filter store health metrics...",
         SubView::Observability(ObservabilitySubView::Ingress) => {
-            "Filter ingress routes, paths, or services..."
+            "Filter ingress routes, paths, or applications..."
         }
         SubView::ModelRunner(ModelRunnerSubView::RuntimeQueue) => {
             "Filter models or compute clusters..."
@@ -374,7 +376,7 @@ mod tests {
                 SubView::Dashboard(DashboardSubView::Overview),
                 true
             ),
-            "Filter applications..."
+            "Filter services..."
         );
         assert_eq!(
             filter_placeholder_for_view(&anon, SubView::Ci(CiSubView::QueueLogs), true),
@@ -423,7 +425,7 @@ mod tests {
                 SubView::Dashboard(DashboardSubView::Overview),
                 true
             ),
-            "Filter applications..."
+            "Filter services..."
         );
 
         let active_obs = AuthState {
@@ -438,7 +440,7 @@ mod tests {
                 SubView::Dashboard(DashboardSubView::Overview),
                 true
             ),
-            "Filter applications or alerts..."
+            "Filter services or alerts..."
         );
 
         let active_full = AuthState {
@@ -458,7 +460,7 @@ mod tests {
                 SubView::Dashboard(DashboardSubView::Overview),
                 true
             ),
-            "Filter applications, nodes, or alerts..."
+            "Filter services, nodes, or alerts..."
         );
         assert_eq!(
             filter_placeholder_for_view(&active_full, SubView::Ci(CiSubView::QueueLogs), true),

@@ -83,18 +83,25 @@ const fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn parse_query_params(route: &mut Route, query: &str) {
+    let repo_scoped = route.area.is_repo_scoped();
+    if !repo_scoped {
+        route.repo = None;
+        route.submodule = None;
+    }
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
         let v = percent_decode_lossy(raw_v);
         match k {
-            "repo" => {
+            "repo" if repo_scoped => {
                 if let Some((owner, repo)) = v.split_once('/') {
                     if !owner.is_empty() && !repo.is_empty() {
                         route.repo = Some(RepoId::new(owner, repo));
                     }
                 }
             }
-            "submodule" if !v.is_empty() => route.submodule = Some(SubmoduleId { path: v }),
+            "submodule" if repo_scoped && !v.is_empty() => {
+                route.submodule = Some(SubmoduleId { path: v });
+            }
             "branch" if !v.is_empty() => route.branch = Some(v),
             "job" => route.job = v.parse::<u64>().ok(),
             "trace" if !v.is_empty() => route.trace_id = Some(v),
@@ -340,6 +347,17 @@ pub struct BreadcrumbCrumb {
 /// Build responsive breadcrumb trail for `route` at `bp`.
 #[must_use]
 pub fn breadcrumb_segments(route: &Route, bp: Breakpoint) -> Vec<BreadcrumbCrumb> {
+    breadcrumb_segments_with_app(route, bp, None)
+}
+
+/// Build responsive breadcrumb trail for `route` at `bp`, surfacing `active_app`
+/// on application-scoped areas (`AbDeploy` and `Observability`) when selected.
+#[must_use]
+pub fn breadcrumb_segments_with_app(
+    route: &Route,
+    bp: Breakpoint,
+    active_app: Option<&str>,
+) -> Vec<BreadcrumbCrumb> {
     if bp == Breakpoint::Phone {
         return vec![
             BreadcrumbCrumb {
@@ -364,17 +382,36 @@ pub fn breadcrumb_segments(route: &Route, bp: Breakpoint) -> Vec<BreadcrumbCrumb
         },
     ];
 
-    if let Some(repo) = &route.repo {
-        crumbs.push(BreadcrumbCrumb {
-            label: format!("{}/{}", repo.owner, repo.repo),
-            route: None,
-        });
-    }
-    if let Some(sub) = &route.submodule {
-        crumbs.push(BreadcrumbCrumb {
-            label: sub.path.clone(),
-            route: None,
-        });
+    if route.area.is_repo_scoped()
+        && matches!(
+            route.subview,
+            SubView::Ci(CiSubView::Trainway) | SubView::Cd(_)
+        )
+    {
+        if let Some(repo) = &route.repo {
+            crumbs.push(BreadcrumbCrumb {
+                label: format!("{}/{}", repo.owner, repo.repo),
+                route: None,
+            });
+        }
+        if let Some(sub) = &route.submodule {
+            crumbs.push(BreadcrumbCrumb {
+                label: sub.path.clone(),
+                route: None,
+            });
+        }
+    } else if matches!(route.area, Area::AbDeploy | Area::Observability)
+        && !matches!(
+            route.subview,
+            SubView::Observability(ObservabilitySubView::DataStore)
+        )
+    {
+        if let Some(app) = active_app.map(str::trim).filter(|a| !a.is_empty()) {
+            crumbs.push(BreadcrumbCrumb {
+                label: app.to_owned(),
+                route: None,
+            });
+        }
     }
     if let Some(branch) = &route.branch {
         crumbs.push(BreadcrumbCrumb {
@@ -578,5 +615,58 @@ mod tests {
             &active_ci,
             SubView::Ci(CiSubView::Trainway)
         ));
+    }
+
+    #[test]
+    fn non_repo_areas_and_unfiltered_repo_subviews_omit_repo_breadcrumbs_and_hashes() {
+        for raw in [
+            "#/ab-deploy/gate?repo=LMA1980/mu-console&submodule=code/ui",
+            "#/observability/logs?repo=LMA1980/mu-console&submodule=code/ui",
+            "#/dashboard/overview?repo=LMA1980/mu-console",
+        ] {
+            let parsed = parse_hash(raw);
+            assert_eq!(parsed.repo, None, "{raw} must drop repo");
+            assert_eq!(parsed.submodule, None, "{raw} must drop submodule");
+            let formatted = format_hash(&parsed);
+            assert!(!formatted.contains("repo="), "{formatted}");
+            assert!(!formatted.contains("submodule="), "{formatted}");
+        }
+
+        // Even if Route holds repo/submodule from an earlier Trainway visit, breadcrumbs omit them
+        // on Scorecards, QueueLogs, Registry, AbDeploy, and Observability.
+        for sv in [
+            SubView::Ci(CiSubView::Scorecards),
+            SubView::Ci(CiSubView::QueueLogs),
+            SubView::Repository(RepositorySubView::Packages),
+            SubView::AbDeploy(AbDeploySubView::IntegrationGate),
+            SubView::Observability(ObservabilitySubView::Logs),
+        ] {
+            let mut r = Route::for_subview(sv);
+            r.repo = Some(RepoId::new("LMA1980", "mu-console"));
+            r.submodule = Some(SubmoduleId {
+                path: "code/ui".into(),
+            });
+            let crumbs = breadcrumb_segments_with_app(&r, Breakpoint::Wide, Some("mu-registry"));
+            assert!(!crumbs.iter().any(|c| c.label == "LMA1980/mu-console"));
+            assert!(!crumbs.iter().any(|c| c.label == "code/ui"));
+            if matches!(sv.area(), Area::AbDeploy | Area::Observability) {
+                assert!(crumbs.iter().any(|c| c.label == "mu-registry"));
+            }
+        }
+
+        // Trainway and CD preserve repo & submodule breadcrumbs.
+        for sv in [
+            SubView::Ci(CiSubView::Trainway),
+            SubView::Cd(CdSubView::Runs),
+        ] {
+            let mut r = Route::for_subview(sv);
+            r.repo = Some(RepoId::new("LMA1980", "mu-console"));
+            r.submodule = Some(SubmoduleId {
+                path: "code/ui".into(),
+            });
+            let crumbs = breadcrumb_segments(&r, Breakpoint::Wide);
+            assert!(crumbs.iter().any(|c| c.label == "LMA1980/mu-console"));
+            assert!(crumbs.iter().any(|c| c.label == "code/ui"));
+        }
     }
 }

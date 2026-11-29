@@ -3,15 +3,16 @@
 //! explicit-activity `Timed` lease timers, and modal/DOM action routing.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use mu_console_layout::{scorecard_page_capacity, SafeArea, Viewport};
 use mu_console_protocol::{
     AbDeploySubView, Area, AuthState, AuthStatus, CiJobSummary, CiSubView, ConsoleSkin, CrtFont,
     DataSource, DialogModel, LogSeverity, MaintenanceMode, ObsLogWindowMeta, ObservabilitySubView,
-    OtelLogEntry, PackageEcosystem, PasskeyEnrollmentGateModel, RepoId, RepoScore, RepoStatus,
+    OtelLogEntry, PackageEcosystem, PasskeyEnrollmentGateModel, RepoId, RepoScore,
     RiskConfirmAction, RiskConfirmDialogModel, Route, SessionRoleDescriptor,
-    SessionRolesDialogModel, SubView, SubmoduleId, SubsystemId, UiCommand, UiError,
-    UserProfileDialogModel, UserProfileTab, ViewModel, Visibility,
+    SessionRolesDialogModel, SmartscapeLayer, SubView, SubmoduleId, SubsystemId, UiCommand,
+    UiError, UserProfileDialogModel, UserProfileTab, ViewModel, Visibility,
 };
 use mu_console_theme::metrics::{CrtFontMetrics, HURMIT, OPEN_DYSLEXIC};
 
@@ -459,6 +460,8 @@ pub struct ConsoleState {
     pub selected_node_id: Option<String>,
     pub log_severity_filter: Option<LogSeverity>,
     pub obs_service_filter: Option<String>,
+    pub selected_ab_app: Option<String>,
+    prev_vm_selected_app: Option<String>,
     pub rendered_ci_log_page: Cell<u32>,
     pub rendered_obs_log_page: Cell<u32>,
     pub reset_obs_log_scroll: Cell<bool>,
@@ -551,6 +554,8 @@ impl ConsoleState {
             selected_node_id: None,
             log_severity_filter: None,
             obs_service_filter: None,
+            selected_ab_app: None,
+            prev_vm_selected_app: None,
             rendered_ci_log_page: Cell::new(0),
             rendered_obs_log_page: Cell::new(0),
             reset_obs_log_scroll: Cell::new(false),
@@ -1239,6 +1244,7 @@ impl ConsoleState {
         let obs_len = view.observe.logs.len();
         let obs_search = view.observe.log_window.search_active;
         let obs_head_changed = obs_len > 0 && self.prev_obs_window_start.is_some();
+        let vm_selected_app = view.selected_application.clone();
 
         self.prev_auth_status = next_status;
         self.prev_github_login.clone_from(&view.auth.github_login);
@@ -1278,6 +1284,14 @@ impl ConsoleState {
         }
         self.prev_obs_window_start = (obs_len > 0).then_some(obs_start);
         self.prev_obs_search_active = obs_search;
+
+        if vm_selected_app != self.prev_vm_selected_app {
+            self.selected_ab_app.clone_from(&vm_selected_app);
+            self.prev_vm_selected_app = vm_selected_app;
+        } else if self.selected_ab_app.is_none() && vm_selected_app.is_some() {
+            self.selected_ab_app = vm_selected_app;
+        }
+        self.clamp_carousel_page();
     }
 
     /// Return filtered repositories obeying public-only boundary unless private read policy held.
@@ -1306,44 +1320,23 @@ impl ConsoleState {
             .collect()
     }
 
-    /// Order scorecards parent-first followed by submodules cleanly.
+    /// Order scorecards strictly alphabetically by `(r.id.owner, r.id.repo)`.
     #[must_use]
     pub fn ordered_carousel_repos(&self) -> Vec<RepoScore> {
         let mut repos = self.filtered_repos();
-        let selected_repo = self.route.repo.as_ref().or_else(|| {
-            self.client
-                .view()
-                .and_then(|v| v.selection.as_ref().map(|s| &s.repo))
-        });
-        let anchor_parent: Option<RepoId> = selected_repo.and_then(|sel| {
-            let entry = repos.iter().find(|r| &r.id == sel)?;
-            if !entry.submodules.is_empty() {
-                Some(entry.id.clone())
-            } else {
-                entry.parents.first().map(|p| p.repo.clone())
-            }
-        });
-        let sub_order: Vec<RepoId> = anchor_parent
-            .as_ref()
-            .and_then(|pid| repos.iter().find(|r| &r.id == pid))
-            .map(|parent| parent.submodules.iter().map(|s| s.repo.clone()).collect())
-            .unwrap_or_default();
-
-        repos.sort_by_key(|r| {
-            let (tier, order) = if anchor_parent.as_ref() == Some(&r.id) {
-                (0_u8, 0_usize)
-            } else if let Some(pos) = sub_order.iter().position(|id| id == &r.id) {
-                (1_u8, pos)
-            } else {
-                let sev = match r.status {
-                    RepoStatus::Failing => 0_usize,
-                    RepoStatus::Running => 1,
-                    RepoStatus::Unknown => 2,
-                    RepoStatus::Passing => 3,
-                };
-                (2_u8, sev)
-            };
-            (tier, order, r.id.owner.clone(), r.id.repo.clone())
+        repos.sort_by(|a, b| {
+            (
+                a.id.owner.to_ascii_lowercase(),
+                a.id.repo.to_ascii_lowercase(),
+                &a.id.owner,
+                &a.id.repo,
+            )
+                .cmp(&(
+                    b.id.owner.to_ascii_lowercase(),
+                    b.id.repo.to_ascii_lowercase(),
+                    &b.id.owner,
+                    &b.id.repo,
+                ))
         });
         repos
     }
@@ -1486,21 +1479,139 @@ impl ConsoleState {
         self.pending_select_at_ms = Some(now_ms.saturating_add(ROTARY_SETTLE_MS));
     }
 
-    /// Distinct service names visible in `Observability`.
+    /// Distinct application names visible in `Observability` across observed daemons,
+    /// commands, and services (excluding `Host` layer entries).
     #[must_use]
     pub fn observed_services(&self) -> Vec<String> {
         let Some(view) = self.client.view() else {
             return Vec::new();
         };
-        let mut names: Vec<String> = view
-            .observe
-            .smartscape_nodes
-            .iter()
-            .map(|n| n.label.clone())
-            .collect();
-        names.sort();
-        names.dedup();
-        names
+        let mut names = BTreeSet::new();
+        for n in &view.observe.smartscape_nodes {
+            if !matches!(n.layer, SmartscapeLayer::Host) && !n.label.trim().is_empty() {
+                names.insert(n.label.trim().to_owned());
+            }
+        }
+        for m in &view.observe.metrics {
+            if !m.service.trim().is_empty() {
+                names.insert(m.service.trim().to_owned());
+            }
+        }
+        for l in &view.observe.logs {
+            if !l.service.trim().is_empty() {
+                names.insert(l.service.trim().to_owned());
+            }
+        }
+        for t in &view.observe.traces {
+            if !t.root_service.trim().is_empty() {
+                names.insert(t.root_service.trim().to_owned());
+            }
+        }
+        for r in &view.observe.ingress_routes {
+            if !r.service_name.trim().is_empty() {
+                names.insert(r.service_name.trim().to_owned());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Canonical application identifier for an A|B deployment entry.
+    #[must_use]
+    pub fn ab_app_key(service: &str, repo: &RepoId, deployment_id: &str) -> String {
+        let svc = service.trim();
+        if !svc.is_empty() {
+            svc.to_owned()
+        } else if !repo.repo.is_empty() {
+            repo.repo.clone()
+        } else {
+            deployment_id.to_owned()
+        }
+    }
+
+    /// Sorted, deduplicated list of applications visible in `Area::AbDeploy`
+    /// across `ab_deployments`, `gate`, and `leases`.
+    #[must_use]
+    pub fn ab_applications(&self) -> Vec<String> {
+        let Some(view) = self.client.view() else {
+            return Vec::new();
+        };
+        let mut apps = BTreeSet::new();
+        for g in &view.ab_deployments {
+            apps.insert(Self::ab_app_key(&g.service, &g.repo, &g.deployment_id));
+        }
+        if let Some(g) = view.gate.as_ref() {
+            if view
+                .ab_deployments
+                .iter()
+                .all(|d| d.deployment_id != g.deployment_id)
+            {
+                apps.insert(Self::ab_app_key(&g.service, &g.repo, &g.deployment_id));
+            }
+        }
+        for l in &view.leases {
+            if !l.service.trim().is_empty() {
+                apps.insert(l.service.trim().to_owned());
+            }
+        }
+        apps.into_iter().collect()
+    }
+
+    /// Active application identifier for `Area::AbDeploy`.
+    #[must_use]
+    pub fn active_ab_application(&self) -> Option<String> {
+        let apps = self.ab_applications();
+        if apps.is_empty() {
+            return None;
+        }
+        self.selected_ab_app
+            .as_deref()
+            .and_then(|s| apps.iter().find(|a| a.as_str() == s).cloned())
+            .or_else(|| {
+                self.client
+                    .view()
+                    .and_then(|v| v.selected_application.as_deref())
+                    .and_then(|s| apps.iter().find(|a| a.as_str() == s).cloned())
+            })
+            .or_else(|| apps.into_iter().next())
+    }
+
+    /// Cycle active application in `Area::AbDeploy`.
+    pub fn rotate_ab_application(&mut self, delta: isize) -> Option<String> {
+        let apps = self.ab_applications();
+        if apps.is_empty() {
+            self.selected_ab_app = None;
+            return None;
+        }
+        let cur_idx = self
+            .active_ab_application()
+            .as_deref()
+            .and_then(|cur| apps.iter().position(|a| a == cur))
+            .unwrap_or(0);
+        let len = isize::try_from(apps.len()).unwrap_or(1);
+        let next = usize::try_from((isize::try_from(cur_idx).unwrap_or(0) + delta).rem_euclid(len))
+            .unwrap_or(0);
+        let next_app = apps[next].clone();
+        self.selected_ab_app = Some(next_app.clone());
+        self.selected_test_idx = 0;
+        Some(next_app)
+    }
+
+    /// Return `true` when `c2-repo-selector` and `[` / `]` rotary shortcuts are active.
+    #[must_use]
+    pub fn is_repo_selector_active(&self) -> bool {
+        let auth = self.auth();
+        let is_public_anon_ci =
+            crate::router::is_public_ci_only_session(&auth) && self.route.area == Area::Ci;
+        !is_public_anon_ci
+            && auth.is_resolved()
+            && !auth.anonymous_lockdown
+            && self.can_access_subview(self.route.subview)
+            && matches!(
+                self.route.subview,
+                SubView::Ci(CiSubView::Trainway) | SubView::Cd(_)
+            )
+            && (crate::router::effective_has_policy(&auth, "ci:repos.public.read")
+                || crate::router::effective_has_policy(&auth, "ci:repos.private.read"))
     }
 
     /// Cycle service filter inside `Observability`.
@@ -1698,22 +1809,36 @@ impl ConsoleState {
         self.select_subview(target)
     }
 
-    /// Update viewport & safe area geometry.
+    /// Update viewport & safe area geometry, clamping carousel pagination to the new capacity.
     pub fn set_viewport(&mut self, viewport: Viewport, safe_area: SafeArea) {
         self.viewport = viewport;
         self.safe_area = safe_area;
+        self.clamp_carousel_page();
+    }
+
+    /// Scorecard cards fitted per carousel page on `viewport`.
+    #[must_use]
+    pub fn scorecard_cards_per_page_for(&self, viewport: Viewport) -> usize {
+        let solved =
+            mu_console_layout::solve(viewport, self.safe_area, Area::Ci, self.font_metrics());
+        scorecard_page_capacity(solved.active_canvas, solved.breakpoint, self.font_metrics())
     }
 
     /// Scorecard cards fitted per carousel page on the current viewport.
     #[must_use]
     pub fn scorecard_cards_per_page(&self) -> usize {
-        let solved = mu_console_layout::solve(
-            self.viewport,
-            self.safe_area,
-            self.route.area,
-            self.font_metrics(),
-        );
-        scorecard_page_capacity(solved.active_canvas, solved.breakpoint, self.font_metrics())
+        self.scorecard_cards_per_page_for(self.viewport)
+    }
+
+    /// Clamp `carousel_page` within the valid page range for the active viewport and filter.
+    pub fn clamp_carousel_page(&mut self) {
+        let total = self.ordered_carousel_repos().len().max(1);
+        let per_page = self.scorecard_cards_per_page().max(1);
+        let total_pages = total.div_ceil(per_page).max(1);
+        let max_page = u32::try_from(total_pages - 1).unwrap_or(0);
+        if self.carousel_page > max_page {
+            self.carousel_page = max_page;
+        }
     }
 
     /// Step scorecard carousel pagination cleanly.
@@ -1721,7 +1846,8 @@ impl ConsoleState {
         let total = self.ordered_carousel_repos().len().max(1);
         let per_page = cards_per_page.max(1);
         let total_pages = total.div_ceil(per_page).max(1);
-        let cur = i32::try_from(self.carousel_page).unwrap_or(0);
+        let max_page = i32::try_from(total_pages - 1).unwrap_or(0);
+        let cur = i32::try_from(self.carousel_page).unwrap_or(0).min(max_page);
         let next = (cur + delta).rem_euclid(i32::try_from(total_pages).unwrap_or(1));
         self.carousel_page = u32::try_from(next).unwrap_or(0);
         UiCommand::Page {
@@ -2166,10 +2292,15 @@ impl ConsoleState {
                     self.inner_index = 0;
                     self.route.repo = Some(r.id.clone());
                     self.route.submodule = None;
-                    return vec![UiCommand::SelectRepo {
+                    let mut cmds = vec![UiCommand::SelectRepo {
                         repo: r.id,
                         submodule: None,
                     }];
+                    let trainway = SubView::Ci(CiSubView::Trainway);
+                    if self.can_access_subview(trainway) {
+                        cmds.extend(self.select_subview(trainway));
+                    }
+                    return cmds;
                 }
             }
         }
@@ -2409,6 +2540,41 @@ impl ConsoleState {
             }
             "obs-smartscape-filter:all" | "obs-smartscape-filter" => {
                 self.obs_smartscape_filter = 0;
+                Vec::new()
+            }
+            "carousel-prev" => {
+                let per_page = self.scorecard_cards_per_page();
+                vec![self.step_carousel(-1, per_page)]
+            }
+            "carousel-next" => {
+                let per_page = self.scorecard_cards_per_page();
+                vec![self.step_carousel(1, per_page)]
+            }
+            "app-prev" => match self.route.area {
+                Area::AbDeploy => self.rotate_ab_application(-1).map_or_else(Vec::new, |app| {
+                    vec![UiCommand::SelectApplication(Some(app))]
+                }),
+                Area::Observability => {
+                    self.rotate_obs_service(-1);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
+            "app-next" => match self.route.area {
+                Area::AbDeploy => self.rotate_ab_application(1).map_or_else(Vec::new, |app| {
+                    vec![UiCommand::SelectApplication(Some(app))]
+                }),
+                Area::Observability => {
+                    self.rotate_obs_service(1);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            },
+            "app-all" => {
+                if self.route.area == Area::Observability {
+                    self.obs_service_filter = None;
+                    self.subview_page = 0;
+                }
                 Vec::new()
             }
             "obs-service-prev" => {
@@ -2729,11 +2895,15 @@ impl ConsoleState {
             }
             "d" | "D" | "f" | "F" => Some(self.toggle_font()),
             "[" if !shift => {
-                self.rotate_outer(-1, now_ms);
+                if self.is_repo_selector_active() {
+                    self.rotate_outer(-1, now_ms);
+                }
                 None
             }
             "]" if !shift => {
-                self.rotate_outer(1, now_ms);
+                if self.is_repo_selector_active() {
+                    self.rotate_outer(1, now_ms);
+                }
                 None
             }
             _ => None,
@@ -3201,8 +3371,8 @@ mod tests {
     fn filter_applicability_placeholders_dormant_roles_and_subview_controls() {
         use mu_console_protocol::dto::RoleSpecDto;
         use mu_console_protocol::{
-            DashboardSubView, ObservabilitySubView, ObserveView, PlatformSubView, RoleBadgeView,
-            SmartscapeLayer, SmartscapeNode,
+            DashboardSubView, ObservabilitySubView, ObserveView, PlatformSubView, RepoStatus,
+            RoleBadgeView, SmartscapeLayer, SmartscapeNode,
         };
 
         // Unresolved session disables filter with resolving placeholder.
@@ -3231,7 +3401,7 @@ mod tests {
 
         st.apply_hash("#/dashboard/overview");
         assert!(st.is_filter_applicable());
-        assert_eq!(st.filter_placeholder_text(), "Filter applications...");
+        assert_eq!(st.filter_placeholder_text(), "Filter services...");
 
         st.apply_hash("#/platform/users");
         assert!(!st.is_filter_applicable());
@@ -3321,7 +3491,7 @@ mod tests {
         st.apply_hash("#/dashboard/overview");
         assert_eq!(
             st.filter_placeholder_text(),
-            "Filter applications, nodes, or alerts..."
+            "Filter services, nodes, or alerts..."
         );
 
         st.apply_hash("#/ci/logs");
@@ -3379,7 +3549,7 @@ mod tests {
         st.apply_hash("#/observe/smartscape");
         assert_eq!(
             st.filter_placeholder_text(),
-            "Filter services, hosts, processes, or layers..."
+            "Filter applications, hosts, processes, or layers..."
         );
         assert!(st
             .activate_target("obs-smartscape-filter:services")
@@ -3394,13 +3564,13 @@ mod tests {
         assert!(st.activate_target("obs-smartscape-filter:all").is_empty());
         assert_eq!(st.obs_smartscape_filter, 0);
 
-        assert!(st.activate_target("obs-service-next").is_empty());
+        assert!(st.activate_target("app-next").is_empty());
         assert_eq!(st.obs_service_filter.as_deref(), Some("alpha-svc"));
-        assert!(st.activate_target("obs-service-prev").is_empty());
+        assert!(st.activate_target("app-prev").is_empty());
         assert_eq!(st.obs_service_filter, None);
-        assert!(st.activate_target("obs-service-prev").is_empty());
+        assert!(st.activate_target("app-prev").is_empty());
         assert_eq!(st.obs_service_filter.as_deref(), Some("beta-svc"));
-        assert!(st.activate_target("obs-service-clear").is_empty());
+        assert!(st.activate_target("app-all").is_empty());
         assert_eq!(st.obs_service_filter, None);
 
         let _ = ObservabilitySubView::ALL;
@@ -3843,5 +4013,141 @@ mod tests {
             explicit.stored_repo_sync(Some("LMA1980/alpha-public@code/ui")),
             StoredRepoSync::Remove
         );
+    }
+
+    #[test]
+    fn repo_rotary_shortcuts_and_scorecard_drilldown_gate_on_repo_filtering_views() {
+        use mu_console_protocol::{CdSubView, DeploymentGate, GateOutcome, RepoStatus, Slot};
+
+        let mut repo_z = RepoScore::new(RepoId::new("LMA1980", "zulu-repo"));
+        repo_z.status = RepoStatus::Failing;
+        let mut repo_a = RepoScore::new(RepoId::new("LMA1980", "alpha-repo"));
+        repo_a.status = RepoStatus::Passing;
+        let mut repo_m = RepoScore::new(RepoId::new("LMA1980", "middle-repo"));
+        repo_m.status = RepoStatus::Passing;
+
+        let vm = ViewModel {
+            auth: AuthState {
+                status: AuthStatus::Active,
+                github_login: Some("ops".into()),
+                passkey_count: 1,
+                active_policies: vec![
+                    "ci:queue.read".into(),
+                    "ci:repos.public.read".into(),
+                    "cd:runs.read".into(),
+                    "ab:slots.read".into(),
+                    "reg:packages.read".into(),
+                ],
+                ..AuthState::default()
+            },
+            repos: vec![repo_z.clone(), repo_a.clone(), repo_m.clone()],
+            ab_deployments: vec![
+                DeploymentGate {
+                    deployment_id: "dep-1".into(),
+                    repo: RepoId::new("LMA1980", "alpha-repo"),
+                    service: "alpha-daemon".into(),
+                    artifact_digest: "sha256:alpha".into(),
+                    target_node: "node-a".into(),
+                    staged_slot: Slot::B,
+                    restore_slot: Slot::A,
+                    lease_expires_epoch_ms: 999_000,
+                    outcome: GateOutcome::Promoted,
+                    rollback_reason: None,
+                    tainted: false,
+                    tests: Vec::new(),
+                },
+                DeploymentGate {
+                    deployment_id: "dep-2".into(),
+                    repo: RepoId::new("LMA1980", "zulu-repo"),
+                    service: "zulu-cli".into(),
+                    artifact_digest: "sha256:zulu".into(),
+                    target_node: "node-a".into(),
+                    staged_slot: Slot::B,
+                    restore_slot: Slot::A,
+                    lease_expires_epoch_ms: 999_000,
+                    outcome: GateOutcome::Pending,
+                    rollback_reason: None,
+                    tainted: false,
+                    tests: Vec::new(),
+                },
+            ],
+            ..ViewModel::default()
+        };
+
+        let mut st = ConsoleState::new();
+        st.init_from_env("#/ci/scorecards", "", None);
+        st.on_worker_frame(&encode(&DataEvent::Snapshot(vm)).expect("encode vm"));
+
+        // Strictly alphabetical by (owner, repo) regardless of Failing status.
+        let ordered = st.ordered_carousel_repos();
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|r| r.id.repo.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha-repo", "middle-repo", "zulu-repo"]
+        );
+
+        // `[` and `]` stay inert on Scorecards, QueueLogs, Registry, and AbDeploy.
+        for inert_sv in [
+            SubView::Ci(CiSubView::Scorecards),
+            SubView::Ci(CiSubView::QueueLogs),
+            SubView::Repository(mu_console_protocol::RepositorySubView::Packages),
+            SubView::AbDeploy(AbDeploySubView::IntegrationGate),
+        ] {
+            let _ = st.select_subview(inert_sv);
+            let prev_repo = st.route.repo.clone();
+            let prev_outer = st.outer_index;
+            assert!(st.on_key("]", false, 100).is_none());
+            assert_eq!(st.route.repo, prev_repo);
+            assert_eq!(st.outer_index, prev_outer);
+        }
+
+        // `[` and `]` work on Trainway and CD.
+        let _ = st.select_subview(SubView::Ci(CiSubView::Trainway));
+        assert!(st.is_repo_selector_active());
+        st.on_key("]", false, 120);
+        assert_eq!(st.route.repo, Some(RepoId::new("LMA1980", "alpha-repo")));
+        let _ = st.select_subview(SubView::Cd(CdSubView::Runs));
+        assert!(st.is_repo_selector_active());
+        st.on_key("]", false, 130);
+        assert_eq!(st.route.repo, Some(RepoId::new("LMA1980", "middle-repo")));
+
+        // Activating repo-select:2 on Scorecards selects zulu-repo and drills into Trainway.
+        let _ = st.select_subview(SubView::Ci(CiSubView::Scorecards));
+        let cmds = st.activate_target("repo-select:2");
+        assert_eq!(st.route.repo, Some(RepoId::new("LMA1980", "zulu-repo")));
+        assert_eq!(st.route.submodule, None);
+        assert_eq!(st.route.subview, SubView::Ci(CiSubView::Trainway));
+        assert!(cmds.contains(&UiCommand::SelectRepo {
+            repo: RepoId::new("LMA1980", "zulu-repo"),
+            submodule: None,
+        }));
+        assert!(cmds.contains(&UiCommand::SelectSubView(SubView::Ci(CiSubView::Trainway))));
+
+        // AbDeploy app-next / app-prev emit UiCommand::SelectApplication across ab_deployments.
+        let _ = st.select_subview(SubView::AbDeploy(AbDeploySubView::IntegrationGate));
+        assert_eq!(st.active_ab_application().as_deref(), Some("alpha-daemon"));
+        assert_eq!(
+            st.activate_target("app-next"),
+            vec![UiCommand::SelectApplication(Some("zulu-cli".into()))]
+        );
+        assert_eq!(st.active_ab_application().as_deref(), Some("zulu-cli"));
+        assert_eq!(
+            st.activate_target("app-prev"),
+            vec![UiCommand::SelectApplication(Some("alpha-daemon".into()))]
+        );
+
+        // Viewport resize and filter shrink clamp carousel_page cleanly.
+        let _ = st.select_subview(SubView::Ci(CiSubView::Scorecards));
+        st.set_viewport(Viewport::new(375.0, 667.0), SafeArea::ZERO);
+        let phone_per_page = st.scorecard_cards_per_page();
+        assert!(phone_per_page >= 1);
+        st.carousel_page = 9;
+        st.clamp_carousel_page();
+        let max_phone_page = u32::try_from(3_usize.div_ceil(phone_per_page) - 1).unwrap_or(0);
+        assert_eq!(st.carousel_page, max_phone_page);
+        st.set_viewport(Viewport::new(1920.0, 1080.0), SafeArea::ZERO);
+        assert_eq!(st.carousel_page, 0);
     }
 }
