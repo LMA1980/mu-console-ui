@@ -3291,7 +3291,13 @@ fn area_and_access_aware_filtering_across_all_8_areas() {
 
     assert!(st.activate_target("obs-smartscape-filter:all").is_empty());
     // Cycle application selector to first sorted application ("alpha-api").
-    assert!(st.activate_target("app-next").is_empty());
+    assert_eq!(
+        st.activate_target("app-next"),
+        vec![UiCommand::SetObsFilter {
+            service: Some("alpha-api".into()),
+            severity: None,
+        }]
+    );
     assert_eq!(st.obs_service_filter.as_deref(), Some("alpha-api"));
     for obs_sv in [
         ObservabilitySubView::Smartscape,
@@ -3314,7 +3320,13 @@ fn area_and_access_aware_filtering_across_all_8_areas() {
         assert!(obs_html.contains("c2-app-selector"));
         assert!(obs_wf.contains("c2-app-selector"));
     }
-    assert!(st.activate_target("app-all").is_empty());
+    assert_eq!(
+        st.activate_target("app-all"),
+        vec![UiCommand::SetObsFilter {
+            service: None,
+            severity: None,
+        }]
+    );
     assert_eq!(st.obs_service_filter, None);
     st.select_subview(SubView::Observability(ObservabilitySubView::Ingress));
     st.set_filter_query("/v1/beta", 710);
@@ -3669,4 +3681,207 @@ fn m2_124_to_128_and_421_service_attribution_app_selector_scorecards_and_redacti
             "{sv:?} wireframe missing Redacted cue"
         );
     }
+}
+
+#[test]
+fn obs_logs_app_selector_fetches_500_server_filtered_rows_and_preserves_known_services() {
+    use mu_console_data::api::FetchKind;
+    use mu_console_data::engine::Effect;
+    use mu_console_protocol::WorkerConfig;
+    use mu_console_theme::scene::{SceneComponent, SceneViewport};
+    use mu_console_ui::scene::build_console_scene_for_skin;
+    use mu_console_ui::state::OBS_LOG_HTML_PAGE_SIZE;
+    use std::fmt::Write as _;
+
+    let drain_posts = |effects: Vec<Effect>, state: &mut ConsoleState| {
+        let mut fetches = Vec::new();
+        for ef in effects {
+            match ef {
+                Effect::Post(ev) => {
+                    let bytes = Engine::encode_event(&ev).expect("encode DataEvent");
+                    state.on_worker_frame(&bytes);
+                }
+                Effect::Fetch { kind, url } => fetches.push((kind, url)),
+                _ => {}
+            }
+        }
+        fetches
+    };
+
+    let make_log_json = |logs: &[(u64, &str, &str, u64)],
+                         next_cursor: Option<&str>,
+                         has_more: bool,
+                         total_matched: u64| {
+        let mut out = String::from("{\"logs\":[");
+        for (idx, (ts_ms, svc, msg, hash)) in logs.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"ts_ns\":{ts_ns},\"severity\":\"INFO\",\"service\":\"{svc}\",\"trace_id\":\"trace-{hash}\",\"message\":\"{msg}\",\"dedup_hash\":{hash}}}",
+                ts_ns = ts_ms * 1_000_000,
+            );
+        }
+        out.push_str("],");
+        match next_cursor {
+            Some(cursor) => {
+                let _ = write!(out, "\"next_cursor\":\"{cursor}\",");
+            }
+            None => out.push_str("\"next_cursor\":null,"),
+        }
+        let _ = write!(
+            out,
+            "\"has_more\":{has_more},\"total_matched\":{total_matched}}}"
+        );
+        out
+    };
+
+    let session_json = r#"{
+        "authenticated": true,
+        "github_login": "ops",
+        "invite_bound": true,
+        "passkey_count": 1,
+        "passkey_enrollment_required": false,
+        "baseline_role": "operator",
+        "bound_roles": ["operator"],
+        "active_policies": [
+            "system:status.read",
+            "system:dashboard.read",
+            "system:unredacted.read",
+            "obs:logs.read",
+            "obs:traces.read"
+        ]
+    }"#;
+
+    let mut eng = Engine::new(42);
+    let mut st = ConsoleState::new();
+    st.init_from_env("#/observability/logs", "", None);
+    let cfg = WorkerConfig::from_query("", "https://console.example.org");
+    drain_posts(eng.handle(UiCommand::Configure(cfg), 0), &mut st);
+    drain_posts(
+        eng.handle(UiCommand::Subscribe(st.route.clone()), 1),
+        &mut st,
+    );
+    drain_posts(
+        eng.on_fetch(&FetchKind::AuthSession, Ok(session_json.into()), 5),
+        &mut st,
+    );
+    drain_posts(eng.tick(200), &mut st);
+
+    // Initial mixed window: 3 services across 500 rows, with only 2 `mu-registry` rows
+    // in the unfiltered head while total_matched across all services is 1_192_829.
+    let mut mixed_logs: Vec<(u64, &str, &str, u64)> = Vec::with_capacity(500);
+    for i in 0..500_u64 {
+        let svc = match i {
+            0 | 1 => "mu-registry",
+            n if n % 2 == 0 => "mu-ci-worker",
+            _ => "mu-ci-controller",
+        };
+        mixed_logs.push((1_795_932_400_500 - i, svc, "mixed log", 10_000 + i));
+    }
+    let initial_logs_json = make_log_json(
+        &mixed_logs,
+        Some("1795932400001000000:0:10499"),
+        true,
+        1_192_829,
+    );
+    drain_posts(
+        eng.on_fetch(&FetchKind::ObsLogs, Ok(initial_logs_json), 450),
+        &mut st,
+    );
+    drain_posts(eng.tick(500), &mut st);
+
+    let sc_initial = build_console_scene_for_skin(ConsoleSkin::Html, &st, SceneViewport::DESKTOP);
+    let app_sel_initial = sc_initial.app_selector.as_ref().expect("app selector");
+    assert_eq!(app_sel_initial.total, 3);
+    assert_eq!(app_sel_initial.label, "All Applications");
+
+    // Cycle through sorted known services (`mu-ci-controller`, `mu-ci-worker`, `mu-registry`).
+    let mut cmds = Vec::new();
+    cmds.extend(st.activate_target("app-next"));
+    cmds.extend(st.activate_target("app-next"));
+    cmds.extend(st.activate_target("app-next"));
+    assert_eq!(st.obs_service_filter.as_deref(), Some("mu-registry"));
+
+    // Before the server responds, HtmlCoreSkin must display the client-matched count (2, Page 1/1)
+    // instead of the stale unfiltered total_matched (1_192_829 / 5965).
+    let sc_pending = build_console_scene_for_skin(ConsoleSkin::Html, &st, SceneViewport::DESKTOP);
+    let pending_sec = sc_pending
+        .sections
+        .iter()
+        .find(|s| s.id == "sec-observe")
+        .expect("sec-observe");
+    let SceneComponent::LogViewer(pending_lv) = &pending_sec.components[0] else {
+        panic!("expected LogViewer");
+    };
+    assert_eq!(pending_lv.entries.len(), 2);
+    let pending_pag = pending_lv.pagination.as_ref().expect("pending pagination");
+    assert_eq!(pending_pag.current_page, 1);
+    assert_eq!(pending_pag.total_pages, 1);
+    assert_eq!(pending_pag.total_items, Some(2));
+
+    // Dispatch queued worker commands into Engine -> must emit GET /api/obs/v1/logs?service=mu-registry&limit=500.
+    let mut saw_filtered_fetch = None;
+    for cmd in cmds {
+        for (kind, url) in drain_posts(eng.handle(cmd, 700), &mut st) {
+            if matches!(kind, FetchKind::ObsLogsQueryPage { .. }) {
+                saw_filtered_fetch = Some((kind, url));
+            }
+        }
+    }
+    let (fetch_kind, fetch_url) =
+        saw_filtered_fetch.expect("expected ObsLogsQueryPage fetch for mu-registry");
+    assert!(
+        fetch_url.contains("service=mu-registry") && fetch_url.contains("limit=500"),
+        "unexpected obs logs query URL: {fetch_url}"
+    );
+
+    // Server returns 500 mu-registry / muregist rows with total_matched = 836, has_more = true.
+    let mut registry_logs: Vec<(u64, &str, &str, u64)> = Vec::with_capacity(500);
+    for i in 0..500_u64 {
+        let svc = if i % 4 == 0 {
+            "muregist"
+        } else {
+            "mu-registry"
+        };
+        registry_logs.push((1_795_932_400_500 - i, svc, "registry audit", 50_000 + i));
+    }
+    let registry_json = make_log_json(
+        &registry_logs,
+        Some("1795932400001000000:0:50499"),
+        true,
+        836,
+    );
+    drain_posts(eng.on_fetch(&fetch_kind, Ok(registry_json), 950), &mut st);
+    drain_posts(eng.tick(1_000), &mut st);
+
+    let sc_loaded = build_console_scene_for_skin(ConsoleSkin::Html, &st, SceneViewport::DESKTOP);
+    let app_sel_loaded = sc_loaded.app_selector.as_ref().expect("app selector");
+    assert_eq!(
+        app_sel_loaded.total, 4,
+        "known_services must persist previous services alongside newly seen aliases instead of collapsing to 1/1"
+    );
+    assert_eq!(app_sel_loaded.index, Some(2));
+    assert_eq!(app_sel_loaded.label, "mu-registry");
+
+    let loaded_sec = sc_loaded
+        .sections
+        .iter()
+        .find(|s| s.id == "sec-observe")
+        .expect("sec-observe");
+    let SceneComponent::LogViewer(loaded_lv) = &loaded_sec.components[0] else {
+        panic!("expected LogViewer");
+    };
+    assert_eq!(loaded_lv.entries.len(), OBS_LOG_HTML_PAGE_SIZE as usize);
+    assert_eq!(loaded_lv.entries.len(), 500);
+    assert_eq!(
+        loaded_lv.title,
+        "Distributed OpenTelemetry Logs (1\u{2013}500 of 836)"
+    );
+    let loaded_pag = loaded_lv.pagination.as_ref().expect("loaded pagination");
+    assert_eq!(loaded_pag.current_page, 1);
+    assert_eq!(loaded_pag.total_pages, 2);
+    assert_eq!(loaded_pag.total_items, Some(836));
+    assert!(!loaded_pag.next.disabled);
 }

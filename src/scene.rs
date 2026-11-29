@@ -10,7 +10,9 @@
 use crate::copy;
 pub use crate::copy::attention_obs_status_label;
 use crate::router::{self, can_access_subview};
-use crate::state::{service_filter_matches, ConsoleState, AREAS, WF_OBS_LOGS_PAGE_SIZE};
+use crate::state::{
+    service_filter_matches, ConsoleState, AREAS, OBS_LOG_HTML_PAGE_SIZE, WF_OBS_LOGS_PAGE_SIZE,
+};
 use mu_console_protocol::dto::{
     POLICY_AB_UNREDACTED_READ, POLICY_CD_UNREDACTED_READ, POLICY_CI_UNREDACTED_READ,
     POLICY_OBS_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
@@ -3835,7 +3837,7 @@ fn build_observe_log_entries(
     let mut occ_counts: BTreeMap<String, u32> = BTreeMap::new();
     logs.iter()
         .enumerate()
-        .filter(|(_, l)| state.obs_log_matches_filters(l, apply_client_query))
+        .filter(|(_, l)| state.obs_log_matches_filters(l, window, apply_client_query))
         .map(|(raw_idx, l)| {
             let level = match l.severity {
                 LogSeverity::Error => SemanticTone::Fail,
@@ -3898,6 +3900,9 @@ fn build_obs_logs_viewer(state: &ConsoleState, auth: &AuthState, skin: ConsoleSk
 
     let client_filter_active = state.log_severity_filter.is_some()
         || state.obs_service_filter.is_some()
+        || state.obs_log_apply_client_query(&window);
+    let unacked_client_filter = (state.obs_service_filter != window.active_service)
+        || (state.log_severity_filter != window.active_severity)
         || state.obs_log_apply_client_query(&window);
     let title = if filtered_count == 0 {
         if window.search_active || client_filter_active {
@@ -3962,25 +3967,29 @@ fn build_obs_logs_viewer(state: &ConsoleState, auth: &AuthState, skin: ConsoleSk
     }
 
     let has_local_wf_paging = skin == ConsoleSkin::Wireframe && local_wf_pages > 1;
-    let newer_enabled = (skin == ConsoleSkin::Wireframe && wf_page > 0) || window.has_newer;
-    let older_enabled =
-        (skin == ConsoleSkin::Wireframe && (wf_page + 1) < local_wf_pages) || window.has_older;
+    let suppress_stale_paging = unacked_client_filter && filtered_count == 0;
+    let newer_enabled = !suppress_stale_paging
+        && ((skin == ConsoleSkin::Wireframe && wf_page > 0) || window.has_newer);
+    let older_enabled = !suppress_stale_paging
+        && ((skin == ConsoleSkin::Wireframe && (wf_page + 1) < local_wf_pages) || window.has_older);
+    let has_server_filtered_total = window.search_active && window.total_matched.is_some();
     let pagination = if window.has_newer
         || window.has_older
         || window.loading_newer
         || window.loading_older
         || window.window_start_index > 0
         || has_local_wf_paging
+        || has_server_filtered_total
     {
         let (current_page, total_pages, total_items) = if skin == ConsoleSkin::Wireframe {
             let page_sz = u32::try_from(WF_OBS_LOGS_PAGE_SIZE).unwrap_or(32);
-            let page_offset = if client_subset {
+            let page_offset = if client_subset || unacked_client_filter {
                 0
             } else {
                 window.window_start_index.div_ceil(page_sz)
             };
             let cur = page_offset + u32::try_from(wf_page).unwrap_or(0) + 1;
-            let total_items = if client_subset {
+            let total_items = if client_subset || unacked_client_filter {
                 u32::try_from(filtered_count).ok()
             } else {
                 window
@@ -3992,16 +4001,21 @@ fn build_obs_logs_viewer(state: &ConsoleState, auth: &AuthState, skin: ConsoleSk
             let est_pages = total_items.map_or(cur, |t| t.div_ceil(page_sz).max(1));
             let local_end = page_offset + u32::try_from(local_wf_pages).unwrap_or(1);
             let tot = est_pages
-                .max(local_end + u32::from(window.has_older))
+                .max(local_end + u32::from(window.has_older && !unacked_client_filter))
                 .max(1);
             (cur, tot, total_items)
+        } else if unacked_client_filter && (client_subset || filtered_count == 0) {
+            let total_items = u32::try_from(filtered_count).ok();
+            let total_pages = total_items.map_or(1, |t| t.div_ceil(OBS_LOG_HTML_PAGE_SIZE).max(1));
+            (1, total_pages, total_items)
         } else {
-            let current_page = (window.window_start_index / 200) + 1;
+            let current_page = (window.window_start_index / OBS_LOG_HTML_PAGE_SIZE) + 1;
             let total_items = window
                 .total_matched
                 .and_then(|t| u32::try_from(t).ok())
                 .or((window.cached_total > 0).then_some(window.cached_total));
-            let estimated_pages = total_items.map_or(current_page, |t| t.div_ceil(200).max(1));
+            let estimated_pages =
+                total_items.map_or(current_page, |t| t.div_ceil(OBS_LOG_HTML_PAGE_SIZE).max(1));
             let total_pages = estimated_pages
                 .max(current_page + u32::from(window.has_older))
                 .max(1);
@@ -6441,6 +6455,7 @@ mod tests {
                     loading_newer: false,
                     search_active: true,
                     pending_live_count: 4,
+                    ..mu_console_protocol::ObsLogWindowMeta::default()
                 },
                 ..mu_console_protocol::ObserveView::default()
             },
@@ -7089,5 +7104,135 @@ mod tests {
                 "{sv:?} must clear {expected_id} when system:unredacted.read held"
             );
         }
+    }
+
+    #[test]
+    fn obs_logs_unacked_filter_clamps_stale_totals_and_html_pages_use_500_step() {
+        use mu_console_protocol::{encode, DataEvent};
+
+        let make_row = |ts_ms: u64, svc: &str| OtelLogEntry {
+            timestamp_ms: ts_ms,
+            severity: LogSeverity::Info,
+            service: svc.into(),
+            trace_id: format!("tr-{svc}-{ts_ms}"),
+            span_id: None,
+            message: format!("msg from {svc}"),
+        };
+
+        let mut st = ConsoleState::new();
+        st.init_from_env("#/observability/logs", "", None);
+        let vm_unacked = ViewModel {
+            auth: AuthState {
+                status: AuthStatus::Active,
+                github_login: Some("ops".into()),
+                active_policies: vec![
+                    "system:dashboard.read".into(),
+                    "obs:logs.read".into(),
+                    "system:unredacted.read".into(),
+                ],
+                ..AuthState::default()
+            },
+            observe: mu_console_protocol::ObserveView {
+                logs: vec![
+                    make_row(1_795_932_400_500, "mu-registry"),
+                    make_row(1_795_932_400_499, "mu-registry"),
+                    make_row(1_795_932_400_498, "mu-ci-worker"),
+                    make_row(1_795_932_400_497, "mu-ci-controller"),
+                ],
+                known_services: vec![
+                    "mu-ci-controller".into(),
+                    "mu-ci-worker".into(),
+                    "mu-registry".into(),
+                ],
+                log_window: ObsLogWindowMeta {
+                    window_start_index: 0,
+                    cached_total: 500,
+                    total_matched: Some(1_192_829),
+                    has_older: true,
+                    has_newer: false,
+                    ..ObsLogWindowMeta::default()
+                },
+                ..mu_console_protocol::ObserveView::default()
+            },
+            ..ViewModel::default()
+        };
+        st.on_worker_frame(&encode(&DataEvent::Snapshot(vm_unacked)).expect("encode"));
+        let _ = st.activate_target("app-next");
+        let _ = st.activate_target("app-next");
+        let _ = st.activate_target("app-next");
+        assert_eq!(st.obs_service_filter.as_deref(), Some("mu-registry"));
+
+        // Unacked client filter must clamp pagination to client matches (2, Page 1/1)
+        // rather than leaking stale total_matched (1_192_829 / 5965).
+        let sc_pending =
+            build_console_scene_for_skin(ConsoleSkin::Html, &st, SceneViewport::DESKTOP);
+        let pending_sec = sc_pending
+            .sections
+            .iter()
+            .find(|s| s.id == "sec-observe")
+            .expect("sec-observe");
+        let SceneComponent::LogViewer(pending_lv) = &pending_sec.components[0] else {
+            panic!("expected LogViewer");
+        };
+        assert_eq!(pending_lv.entries.len(), 2);
+        let pending_pag = pending_lv.pagination.as_ref().expect("pending pagination");
+        assert_eq!(pending_pag.current_page, 1);
+        assert_eq!(pending_pag.total_pages, 1);
+        assert_eq!(pending_pag.total_items, Some(2));
+
+        // Server acknowledges the `mu-registry` filter at page 2 (window_start_index = 500, 836 matched).
+        let vm_acked = ViewModel {
+            observe: mu_console_protocol::ObserveView {
+                logs: vec![
+                    make_row(1_795_932_400_000, "mu-registry"),
+                    make_row(1_795_932_399_999, "muregist"),
+                ],
+                known_services: vec![
+                    "mu-ci-controller".into(),
+                    "mu-ci-worker".into(),
+                    "mu-registry".into(),
+                ],
+                log_window: ObsLogWindowMeta {
+                    window_start_index: OBS_LOG_HTML_PAGE_SIZE,
+                    cached_total: 836,
+                    total_matched: Some(836),
+                    has_newer: true,
+                    has_older: false,
+                    search_active: true,
+                    active_service: Some("mu-registry".into()),
+                    ..ObsLogWindowMeta::default()
+                },
+                ..mu_console_protocol::ObserveView::default()
+            },
+            auth: AuthState {
+                status: AuthStatus::Active,
+                github_login: Some("ops".into()),
+                active_policies: vec![
+                    "system:dashboard.read".into(),
+                    "obs:logs.read".into(),
+                    "system:unredacted.read".into(),
+                ],
+                ..AuthState::default()
+            },
+            ..ViewModel::default()
+        };
+        st.on_worker_frame(&encode(&DataEvent::Snapshot(vm_acked)).expect("encode"));
+        let sc_acked = build_console_scene_for_skin(ConsoleSkin::Html, &st, SceneViewport::DESKTOP);
+        let acked_sel = sc_acked.app_selector.as_ref().expect("app selector");
+        assert_eq!(acked_sel.total, 4);
+        assert_eq!(acked_sel.index, Some(2));
+        let acked_sec = sc_acked
+            .sections
+            .iter()
+            .find(|s| s.id == "sec-observe")
+            .expect("sec-observe");
+        let SceneComponent::LogViewer(acked_lv) = &acked_sec.components[0] else {
+            panic!("expected LogViewer");
+        };
+        assert_eq!(acked_lv.entries.len(), 2);
+        let acked_pag = acked_lv.pagination.as_ref().expect("acked pagination");
+        assert_eq!(acked_pag.current_page, 2);
+        assert_eq!(acked_pag.total_pages, 2);
+        assert_eq!(acked_pag.total_items, Some(836));
     }
 }
