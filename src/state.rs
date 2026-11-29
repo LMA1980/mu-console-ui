@@ -450,6 +450,7 @@ pub struct ConsoleState {
     pub log_page: u32,
     pub follow_log: bool,
     pub ci_queue_filter: u8,
+    pub trainway_include_merged: bool,
     pub selected_stage_idx: Option<usize>,
     pub selected_history_idx: usize,
     pub selected_test_idx: usize,
@@ -544,6 +545,7 @@ impl ConsoleState {
             log_page: 0,
             follow_log: true,
             ci_queue_filter: 0,
+            trainway_include_merged: false,
             selected_stage_idx: None,
             selected_history_idx: 0,
             selected_test_idx: 0,
@@ -2292,11 +2294,40 @@ impl ConsoleState {
         }
         if let Some(track_ref) = id.strip_prefix("c5-track-") {
             self.route.branch = Some(track_ref.into());
-            if let Some(job_id) = self.active_job_id() {
+            let branch_job = self
+                .client
+                .view()
+                .and_then(|v| v.topology.as_ref())
+                .and_then(|t| {
+                    t.trains
+                        .iter()
+                        .filter(|tr| tr.ref_name == track_ref)
+                        .map(|tr| tr.job_id)
+                        .max()
+                        .or_else(|| {
+                            t.branches
+                                .iter()
+                                .find(|b| b.ref_name == track_ref)
+                                .and_then(|b| b.last_job)
+                        })
+                })
+                .or_else(|| self.active_job_id());
+            if let Some(job_id) = branch_job {
                 self.route.job = Some(job_id);
                 return vec![UiCommand::SelectJob { job_id }];
             }
             return Vec::new();
+        }
+        match id {
+            "c5-scope:live" => {
+                self.trainway_include_merged = false;
+                return Vec::new();
+            }
+            "c5-scope:all" => {
+                self.trainway_include_merged = true;
+                return Vec::new();
+            }
+            _ => {}
         }
         if let Some(hist) = id.strip_prefix("c6-history:") {
             if let Ok(idx) = hist.parse::<usize>() {

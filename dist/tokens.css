@@ -46,6 +46,22 @@ input,select,textarea,.mu-input{font-family:var(--font-crt);font-size:16px;color
 .mu-card-bar,.mu-section-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
 .mu-card-title,.mu-dialog-title,.mu-section-header h2{margin:0;font-size:14px}
 .mu-trainway-svg{width:100%;height:auto;display:block;max-width:100%}
+.mu-trainway-histogram{display:flex;flex-direction:column;gap:4px;padding:8px 10px;background:var(--bg-panel);border:1px solid var(--border-wireframe);border-radius:4px}
+.mu-hist-caption{margin:0;font-size:12px;color:var(--text-muted)}
+.mu-hist-svg{width:100%;height:58px;display:block;max-width:100%}
+.mu-trainway-track{display:flex;flex-direction:column;gap:8px;padding:10px 12px;background:var(--bg-panel);border:1px solid var(--border-wireframe);border-radius:4px}
+.mu-trainway-track[data-selected="true"]{border-color:var(--accent-neon-cyan)}
+.mu-trainway-track[data-live="false"]{opacity:0.78}
+.mu-track-meta,.mu-track-steps{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.mu-track-meta .mu-btn{margin-left:auto}
+.mu-z-badge,.mu-pr-badge,.mu-checkpoint{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border:1px solid var(--border-wireframe);border-radius:4px;font-size:12px;background:var(--bg-screen)}
+.mu-z-badge{font-weight:700}
+.mu-pr-badge[data-tone="pass"],.mu-checkpoint[data-tone="pass"]{border-color:var(--status-pass);color:var(--status-pass)}
+.mu-pr-badge[data-tone="warn"],.mu-checkpoint[data-tone="warn"]{border-color:var(--status-warn);color:var(--status-warn)}
+.mu-pr-badge[data-tone="fail"],.mu-checkpoint[data-tone="fail"]{border-color:var(--status-fail);color:var(--status-fail)}
+.mu-pr-badge[data-tone="info"],.mu-checkpoint[data-tone="info"]{border-color:var(--status-info);color:var(--status-info)}
+.mu-cp-dot{width:7px;height:7px;border-radius:50%;background:currentColor;flex:0 0 auto}
+.mu-node-tag{font-size:12px;color:var(--text-muted)}
 .mu-sparkline-svg{width:100%;height:40px;max-height:44px;display:block;max-width:100%}
 .mu-sparkline-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));gap:10px;align-items:stretch}
 .mu-sparkline-card{min-width:0;padding:10px 12px;gap:6px}

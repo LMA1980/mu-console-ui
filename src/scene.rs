@@ -22,7 +22,7 @@ use mu_console_protocol::{
     CiJobSummary, CiSubView, ConsoleSkin, CrtFont, DashboardSubView, DeploymentGate,
     DialogModel as ProtoDialogModel, GateOutcome, LogSeverity, ModelRunnerSubView,
     ObsLogWindowMeta, ObservabilitySubView, OtelLogEntry, PackageEcosystem, PlatformSubView,
-    ProblemCategory, RepoStatus, RepositorySubView, RiskConfirmAction, RoleActivationKind,
+    PrState, ProblemCategory, RepoStatus, RepositorySubView, RiskConfirmAction, RoleActivationKind,
     RoleLeaseView, SloProblem, Slot, SmartscapeLayer, StageState, StepUpRequirement, SubView,
     SubsystemHealthEntry, SubsystemId, SubsystemStatus, TestState, UiError, ViewModel, Visibility,
 };
@@ -32,8 +32,8 @@ use mu_console_theme::scene::{
     Pagination, PasskeyEnrollmentDialog, PlatformPanel, RepoSelector, RiskConfirmDialog, RoleBadge,
     SceneBanner, SceneComponent, SceneSection, SceneViewport, SessionRoleOption,
     SessionRolesDialog, SparklineCard, StatusLamp, StatusMatrix, SubViewTab, TableCell,
-    TableColumn, TableGrid, TableRow, TrainwayCheckpoint, TrainwayGraph, TrainwayTrack,
-    UserProfileDialog,
+    TableColumn, TableGrid, TableRow, TrainwayCheckpoint, TrainwayGraph, TrainwayHistogramBar,
+    TrainwayPrBadge, TrainwayTrack, UserProfileDialog,
 };
 use mu_console_theme::skin::{SemanticTone, SignalGlyph};
 use std::collections::{BTreeMap, HashSet};
@@ -2078,56 +2078,496 @@ fn build_ci_scorecards(
     scene.sections.push(sec);
 }
 
+fn collect_trainway_nodes(
+    view: Option<&ViewModel>,
+    topo: Option<&mu_console_protocol::RepoTopology>,
+) -> Vec<String> {
+    let mut nodes = Vec::new();
+    if let Some(v) = view {
+        for n in &v.nodes {
+            if !n.id.is_empty() && !nodes.contains(&n.id) {
+                nodes.push(n.id.clone());
+            }
+        }
+    }
+    if let Some(t) = topo {
+        for tr in &t.trains {
+            for sn in &tr.stage_nodes {
+                if let Some(id) = sn.as_deref().filter(|s| !s.is_empty()) {
+                    if !nodes.iter().any(|existing| existing == id) {
+                        nodes.push(id.to_string());
+                    }
+                }
+            }
+            if let Some(id) = tr.node_id.as_deref().filter(|s| !s.is_empty()) {
+                if !nodes.iter().any(|existing| existing == id) {
+                    nodes.push(id.to_string());
+                }
+            }
+        }
+    }
+    let needs_queued = topo.is_some_and(|t| {
+        t.trains.iter().any(|tr| {
+            tr.stage_states.iter().enumerate().any(|(si, st)| {
+                let has_node = tr.stage_nodes.get(si).and_then(|n| n.as_deref()).is_some()
+                    || (*st != StageState::Pending && tr.node_id.is_some());
+                !has_node
+            })
+        })
+    });
+    if (needs_queued || nodes.is_empty()) && !nodes.iter().any(|n| n == "queued") {
+        nodes.push("queued".into());
+    }
+    nodes
+}
+
+fn build_pr_badge(pr_state: PrState, pr_number: Option<u32>, push_count: u32) -> TrainwayPrBadge {
+    let pr_tag = pr_number.map_or_else(|| "PR".into(), |n| format!("PR #{n}"));
+    match pr_state {
+        PrState::Draft => TrainwayPrBadge {
+            label: format!("{pr_tag} DRAFT"),
+            tone: SemanticTone::Warn,
+            merged_into_main: false,
+            open_toward_main: true,
+        },
+        PrState::Open => TrainwayPrBadge {
+            label: format!("{pr_tag} OPEN"),
+            tone: SemanticTone::Info,
+            merged_into_main: false,
+            open_toward_main: true,
+        },
+        PrState::Merged => TrainwayPrBadge {
+            label: format!("{pr_tag} MERGED"),
+            tone: SemanticTone::Pass,
+            merged_into_main: true,
+            open_toward_main: false,
+        },
+        PrState::Closed => TrainwayPrBadge {
+            label: format!("{pr_tag} CLOSED"),
+            tone: SemanticTone::Neutral,
+            merged_into_main: false,
+            open_toward_main: false,
+        },
+        PrState::None => {
+            let noun = if push_count == 1 { "push" } else { "pushes" };
+            TrainwayPrBadge {
+                label: format!("UPSTREAM · {} {noun}", push_count.max(1)),
+                tone: SemanticTone::Neutral,
+                merged_into_main: false,
+                open_toward_main: false,
+            }
+        }
+    }
+}
+
+fn build_track_checkpoints(
+    stations: &[String],
+    nodes: &[String],
+    tr: Option<&mu_console_protocol::Train>,
+) -> Vec<TrainwayCheckpoint> {
+    let queued_idx = nodes
+        .iter()
+        .position(|n| n == "queued")
+        .and_then(|i| u32::try_from(i).ok());
+    let Some(tr) = tr else {
+        return stations
+            .iter()
+            .enumerate()
+            .map(|(si, st_name)| TrainwayCheckpoint {
+                stage_index: u32::try_from(si).unwrap_or(0),
+                stage_name: st_name.clone(),
+                node_index: queued_idx,
+                node_label: Some("queued".into()),
+                signal: SignalGlyph::BlockPending,
+                tone: SemanticTone::Neutral,
+                label: Some("Idle".into()),
+            })
+            .collect();
+    };
+    let n_st = stations.len().max(tr.stage_states.len());
+    (0..n_st)
+        .map(|si| {
+            let st = tr
+                .stage_states
+                .get(si)
+                .copied()
+                .unwrap_or(StageState::Pending);
+            let node_opt = tr
+                .stage_nodes
+                .get(si)
+                .and_then(|n| n.as_deref())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if st == StageState::Pending {
+                        None
+                    } else {
+                        tr.node_id.as_deref().filter(|s| !s.is_empty())
+                    }
+                });
+            let node_lbl = node_opt.unwrap_or("queued");
+            let node_idx = nodes
+                .iter()
+                .position(|n| n == node_lbl)
+                .and_then(|i| u32::try_from(i).ok())
+                .or(queued_idx);
+            TrainwayCheckpoint {
+                stage_index: u32::try_from(si).unwrap_or(0),
+                stage_name: stations
+                    .get(si)
+                    .cloned()
+                    .unwrap_or_else(|| format!("S{}", si + 1)),
+                node_index: node_idx,
+                node_label: Some(node_lbl.to_string()),
+                signal: stage_state_signal(st),
+                tone: stage_state_tone(st),
+                label: Some(format!("{st:?}")),
+            }
+        })
+        .collect()
+}
+
+fn build_trainway_histogram(
+    topo: Option<&mu_console_protocol::RepoTopology>,
+    include_merged: bool,
+) -> (Vec<TrainwayHistogramBar>, Option<String>) {
+    let Some(t) = topo else {
+        return (Vec::new(), None);
+    };
+    let mut live_refs: HashSet<&str> = HashSet::new();
+    live_refs.insert(t.default_branch.as_str());
+    for b in &t.branches {
+        if b.live {
+            live_refs.insert(b.ref_name.as_str());
+        }
+    }
+    let mut by_branch: BTreeMap<&str, (u32, u32, u32, u64)> = BTreeMap::new();
+    let mut total_runs = 0_u32;
+    for entry in &t.push_history {
+        let is_live = live_refs.contains(entry.ref_name.as_str());
+        if !include_merged && !is_live {
+            continue;
+        }
+        total_runs = total_runs.saturating_add(1);
+        let slot = by_branch
+            .entry(entry.ref_name.as_str())
+            .or_insert((0, 0, 0, 0));
+        match entry.status {
+            StageState::Passed => slot.0 = slot.0.saturating_add(1),
+            StageState::Running | StageState::Pending | StageState::Skipped => {
+                slot.1 = slot.1.saturating_add(1);
+            }
+            StageState::Failed => slot.2 = slot.2.saturating_add(1),
+        }
+        slot.3 = slot.3.max(entry.queued_at_ms);
+    }
+    let mut rows: Vec<(&str, u32, u32, u32, u64)> = by_branch
+        .into_iter()
+        .map(|(r, (p, run, f, ts))| (r, p, run, f, ts))
+        .collect();
+    rows.sort_by_key(|row| (row.4, row.0));
+    if rows.len() > 10 {
+        let start = rows.len() - 10;
+        rows.drain(..start);
+    }
+    let bars: Vec<TrainwayHistogramBar> = rows
+        .into_iter()
+        .map(
+            |(ref_name, passed, running, failed, _)| TrainwayHistogramBar {
+                label: ref_name.to_string(),
+                passed,
+                running,
+                failed,
+                is_live_branch: live_refs.contains(ref_name),
+            },
+        )
+        .collect();
+    let caption = if bars.is_empty() {
+        None
+    } else {
+        let b_noun = if bars.len() == 1 {
+            "branch"
+        } else {
+            "branches"
+        };
+        let r_noun = if total_runs == 1 { "push" } else { "pushes" };
+        Some(format!(
+            "Upstream push cadence ({total_runs} {r_noun} across {} {b_noun})",
+            bars.len()
+        ))
+    };
+    (bars, caption)
+}
+
 fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut ConsoleScene) {
     let view = state.client.view();
     let topo = view.and_then(|v| v.topology.as_ref());
     let stations: Vec<String> = topo
         .map(|t| t.stations.iter().map(|s| s.label.clone()).collect())
         .unwrap_or_else(|| vec!["FMT".into(), "CLIPPY".into(), "TEST".into()]);
+    let nodes = collect_trainway_nodes(view, topo);
     let station_hay = stations.join(" ");
-    let tracks: Vec<TrainwayTrack> = topo
-        .map(|t| {
+
+    let live_count = topo.map_or(0, |t| t.branches.iter().filter(|b| b.live).count()) + 1;
+    let merged_count = topo.map_or(0, |t| t.branches.iter().filter(|b| !b.live).count());
+    let scope_controls = vec![
+        ActionControl::new(
+            "c5-scope:live",
+            format!("Live Branches ({live_count})"),
+            "c5-scope:live",
+        )
+        .with_pressed(!state.trainway_include_merged),
+        ActionControl::new(
+            "c5-scope:all",
+            format!("+ Merged History ({merged_count})"),
+            "c5-scope:all",
+        )
+        .with_pressed(state.trainway_include_merged),
+    ];
+
+    let mut tracks: Vec<TrainwayTrack> = Vec::new();
+    if let Some(t) = topo {
+        let latest_train_for = |branch_ref: &str| -> Option<&mu_console_protocol::Train> {
             t.trains
                 .iter()
-                .filter(|tr| {
-                    let node_str = tr.node_id.as_deref().unwrap_or("");
-                    let hay = format!("{} {} {station_hay}", tr.ref_name, node_str);
-                    service_filter_matches(&state.filter_query, &hay)
-                })
-                .enumerate()
-                .map(|(idx, tr)| TrainwayTrack {
-                    id: format!("c5-track-{}", tr.ref_name),
-                    ref_name: tr.ref_name.clone(),
-                    lane: u32::try_from(idx).unwrap_or(0),
-                    fork_stage: 0,
-                    dashed: tr.node_lost,
-                    fading: false,
-                    checkpoints: tr
-                        .stage_states
+                .filter(|tr| tr.ref_name == branch_ref)
+                .max_by_key(|tr| tr.job_id)
+        };
+        // Z0: Default branch (`main`) anchor slice.
+        let main_tr = latest_train_for(&t.default_branch);
+        let main_nodes_hay = main_tr
+            .map(|tr| {
+                tr.stage_nodes
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let main_hay = format!("{} {main_nodes_hay} {station_hay}", t.default_branch);
+        if state.filter_query.trim().is_empty()
+            || service_filter_matches(&state.filter_query, &main_hay)
+        {
+            let checkpoints = build_track_checkpoints(&stations, &nodes, main_tr);
+            let commit_short = main_tr
+                .map(|tr| tr.commit_sha.chars().take(7).collect::<String>())
+                .filter(|s| !s.is_empty());
+            tracks.push(TrainwayTrack {
+                id: format!("c5-track-{}", t.default_branch),
+                ref_name: t.default_branch.clone(),
+                lane: 0,
+                z_index: 0,
+                fork_stage: 0,
+                is_main: true,
+                is_live: true,
+                push_count: u32::try_from(
+                    t.push_history
                         .iter()
-                        .enumerate()
-                        .map(|(si, st)| TrainwayCheckpoint {
-                            stage_index: u32::try_from(si).unwrap_or(0),
-                            stage_name: stations.get(si).cloned().unwrap_or_default(),
-                            signal: stage_state_signal(*st),
-                            tone: stage_state_tone(*st),
-                            label: Some(format!("{st:?}")),
-                        })
-                        .collect(),
-                    node_tag: tr.node_id.clone(),
-                    node_lost: tr.node_lost,
-                    action: Some(ActionControl::new(
-                        format!("c5-track-{}", tr.ref_name),
+                        .filter(|p| p.ref_name == t.default_branch)
+                        .count()
+                        .max(usize::from(main_tr.is_some())),
+                )
+                .unwrap_or(1),
+                commit_short,
+                pr_badge: None,
+                dashed: main_tr.is_some_and(|tr| tr.node_lost),
+                fading: false,
+                checkpoints,
+                node_tag: main_tr.and_then(|tr| tr.node_id.clone()),
+                node_lost: main_tr.is_some_and(|tr| tr.node_lost),
+                action: main_tr.map(|_| {
+                    ActionControl::new(
+                        format!("c5-track-{}", t.default_branch),
                         "Inspect",
-                        format!("c5-track-{}", tr.ref_name),
-                    )),
+                        format!("c5-track-{}", t.default_branch),
+                    )
+                }),
+            });
+        }
+
+        // Z1..: Branch / PR slices (filtered by live/merged scope and filter_query).
+        let mut seen_refs: HashSet<String> = HashSet::new();
+        seen_refs.insert(t.default_branch.clone());
+        let mut next_z: u32 = 1;
+        for b in &t.branches {
+            if !seen_refs.insert(b.ref_name.clone()) {
+                continue;
+            }
+            if !state.trainway_include_merged && !b.live {
+                continue;
+            }
+            let tr = latest_train_for(&b.ref_name);
+            let badge = build_pr_badge(b.pr_state, b.pr_number, b.push_count);
+            let nodes_hay = tr
+                .map(|t_item| {
+                    t_item
+                        .stage_nodes
+                        .iter()
+                        .flatten()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 })
-                .collect()
-        })
-        .unwrap_or_default();
+                .unwrap_or_default();
+            let hay = format!("{} {} {} {station_hay}", b.ref_name, badge.label, nodes_hay);
+            if !service_filter_matches(&state.filter_query, &hay) {
+                continue;
+            }
+            let checkpoints = build_track_checkpoints(&stations, &nodes, tr);
+            let commit_short = tr
+                .map(|t_item| t_item.commit_sha.chars().take(7).collect::<String>())
+                .filter(|s| !s.is_empty());
+            tracks.push(TrainwayTrack {
+                id: format!("c5-track-{}", b.ref_name),
+                ref_name: b.ref_name.clone(),
+                lane: next_z,
+                z_index: next_z,
+                fork_stage: b.fork_stage,
+                is_main: false,
+                is_live: b.live,
+                push_count: b.push_count.max(1),
+                commit_short,
+                pr_badge: Some(badge),
+                dashed: tr.is_some_and(|t_item| t_item.node_lost)
+                    || matches!(
+                        b.phase,
+                        mu_console_protocol::SidingPhase::UnderConstruction
+                            | mu_console_protocol::SidingPhase::Fading { .. }
+                    ),
+                fading: matches!(b.phase, mu_console_protocol::SidingPhase::Fading { .. }),
+                checkpoints,
+                node_tag: tr.and_then(|t_item| t_item.node_id.clone()),
+                node_lost: tr.is_some_and(|t_item| t_item.node_lost),
+                action: Some(ActionControl::new(
+                    format!("c5-track-{}", b.ref_name),
+                    "Inspect",
+                    format!("c5-track-{}", b.ref_name),
+                )),
+            });
+            next_z = next_z.saturating_add(1);
+        }
+
+        // Also include any trains on non-default refs not listed in `t.branches`.
+        for tr in &t.trains {
+            if !seen_refs.insert(tr.ref_name.clone()) {
+                continue;
+            }
+            let nodes_hay = tr
+                .stage_nodes
+                .iter()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let hay = format!(
+                "{} {} {nodes_hay} {station_hay}",
+                tr.ref_name,
+                tr.node_id.as_deref().unwrap_or("")
+            );
+            if !service_filter_matches(&state.filter_query, &hay) {
+                continue;
+            }
+            let checkpoints = build_track_checkpoints(&stations, &nodes, Some(tr));
+            let commit_short =
+                Some(tr.commit_sha.chars().take(7).collect::<String>()).filter(|s| !s.is_empty());
+            tracks.push(TrainwayTrack {
+                id: format!("c5-track-{}", tr.ref_name),
+                ref_name: tr.ref_name.clone(),
+                lane: next_z,
+                z_index: next_z,
+                fork_stage: 0,
+                is_main: false,
+                is_live: true,
+                push_count: 1,
+                commit_short,
+                pr_badge: Some(build_pr_badge(PrState::None, None, 1)),
+                dashed: tr.node_lost,
+                fading: false,
+                checkpoints,
+                node_tag: tr.node_id.clone(),
+                node_lost: tr.node_lost,
+                action: Some(ActionControl::new(
+                    format!("c5-track-{}", tr.ref_name),
+                    "Inspect",
+                    format!("c5-track-{}", tr.ref_name),
+                )),
+            });
+            next_z = next_z.saturating_add(1);
+        }
+    }
+
+    let (histogram, histogram_caption) =
+        build_trainway_histogram(topo, state.trainway_include_merged);
     let can_resume = auth.has_policy("ci:jobs.resume");
     let can_restart = auth.has_policy("ci:jobs.restart");
-    let sel_job = selected_ci_job(state);
+    let sel_job = if state.route.job.is_none()
+        && state.route.branch.is_none()
+        && !state.trainway_include_merged
+    {
+        let live_refs: HashSet<&str> = tracks
+            .iter()
+            .filter(|tr| tr.is_live)
+            .map(|tr| tr.ref_name.as_str())
+            .collect();
+        state
+            .visible_ci_jobs()
+            .into_iter()
+            .find(|j| live_refs.contains(j.ref_name.as_str()))
+            .or_else(|| selected_ci_job(state))
+    } else {
+        selected_ci_job(state)
+    };
+    let selected_track_id = state
+        .route
+        .branch
+        .as_deref()
+        .or_else(|| sel_job.as_ref().map(|j| j.ref_name.as_str()))
+        .map(|r| format!("c5-track-{r}"));
+
+    let mut inspector_attrs = Vec::new();
+    if let Some(job) = sel_job.as_ref() {
+        inspector_attrs.push(KeyValueEntry {
+            key: "Branch".into(),
+            value: job.ref_name.clone(),
+            detail: None,
+            tone: SemanticTone::Neutral,
+            mono: true,
+            action: None,
+        });
+        if let Some(branch) =
+            topo.and_then(|t| t.branches.iter().find(|b| b.ref_name == job.ref_name))
+        {
+            let badge = build_pr_badge(branch.pr_state, branch.pr_number, branch.push_count);
+            inspector_attrs.push(KeyValueEntry {
+                key: "PR / Lifecycle".into(),
+                value: badge.label,
+                detail: None,
+                tone: badge.tone,
+                mono: false,
+                action: None,
+            });
+            inspector_attrs.push(KeyValueEntry {
+                key: "Upstream Pushes".into(),
+                value: branch.push_count.max(1).to_string(),
+                detail: None,
+                tone: SemanticTone::Neutral,
+                mono: false,
+                action: None,
+            });
+        }
+        for st in &job.stages {
+            let node_lbl = st.assigned_node.as_deref().unwrap_or("queued");
+            inspector_attrs.push(KeyValueEntry {
+                key: st.name.clone(),
+                value: format!("{node_lbl} ({})", st.state.label()),
+                detail: None,
+                tone: stage_state_tone(st.state),
+                mono: true,
+                action: None,
+            });
+        }
+    }
+
     let controls = if let Some(job) = sel_job.as_ref() {
         vec![
             ActionControl::new(
@@ -2151,9 +2591,14 @@ fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut Console
         SceneSection::new("sec-ci-trainway", "CI Pipeline Trainway")
             .with_component(SceneComponent::TrainwayGraph(TrainwayGraph {
                 id: "tw-ci-main".into(),
-                title: "Active Branch Lanes".into(),
+                title: "3D Matrix (Step x Worker Node x Branch)".into(),
                 stations,
+                nodes,
                 tracks,
+                scope_controls,
+                histogram,
+                histogram_caption,
+                selected_track_id,
             }))
             .with_component(SceneComponent::PlatformPanel(PlatformPanel {
                 id: "c5-selected-inspector".into(),
@@ -2165,7 +2610,7 @@ fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut Console
                     .as_ref()
                     .map(|j| format!("{}/{} · {}", j.repo.owner, j.repo.repo, j.benchmark_summary)),
                 tone: sel_job.as_ref().map_or(SemanticTone::Neutral, job_tone),
-                attributes: vec![],
+                attributes: inspector_attrs,
                 controls,
             })),
     );
