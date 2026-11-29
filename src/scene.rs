@@ -11,17 +11,21 @@ use crate::copy;
 pub use crate::copy::attention_obs_status_label;
 use crate::router::{self, can_access_subview};
 use crate::state::{service_filter_matches, ConsoleState, AREAS, WF_OBS_LOGS_PAGE_SIZE};
+use mu_console_protocol::dto::{
+    POLICY_AB_UNREDACTED_READ, POLICY_CD_UNREDACTED_READ, POLICY_CI_UNREDACTED_READ,
+    POLICY_OBS_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
+};
 use mu_console_protocol::{
     AbDeploySubView, Area, AuthState, AuthStatus, CanaryBundleState, CdRunState, CdSubView,
-    CiJobSummary, CiSubView, ConsoleSkin, CrtFont, DashboardSubView,
+    CiJobSummary, CiSubView, ConsoleSkin, CrtFont, DashboardSubView, DeploymentGate,
     DialogModel as ProtoDialogModel, GateOutcome, LogSeverity, ModelRunnerSubView,
     ObsLogWindowMeta, ObservabilitySubView, OtelLogEntry, PackageEcosystem, PlatformSubView,
     ProblemCategory, RepoStatus, RepositorySubView, RiskConfirmAction, RoleActivationKind,
     RoleLeaseView, SloProblem, Slot, SmartscapeLayer, StageState, StepUpRequirement, SubView,
-    SubsystemHealthEntry, SubsystemId, SubsystemStatus, TestState, UiError, Visibility,
+    SubsystemHealthEntry, SubsystemId, SubsystemStatus, TestState, UiError, ViewModel, Visibility,
 };
 use mu_console_theme::scene::{
-    self as theme_scene, ActionControl, ConsoleScene, GateChecklist, GateItem,
+    self as theme_scene, ActionControl, ApplicationSelector, ConsoleScene, GateChecklist, GateItem,
     InviteCreatedOnceDialog, KeyValueEntry, KeyValueList, LogEntry, LogViewer, MatrixCell, NavTab,
     Pagination, PasskeyEnrollmentDialog, PlatformPanel, RepoSelector, RiskConfirmDialog, RoleBadge,
     SceneBanner, SceneComponent, SceneSection, SceneViewport, SessionRoleOption,
@@ -43,7 +47,7 @@ pub fn build_console_scene(state: &ConsoleState, viewport: SceneViewport) -> Con
 pub fn build_console_scene_for_skin(
     skin: ConsoleSkin,
     state: &ConsoleState,
-    _viewport: SceneViewport,
+    viewport: SceneViewport,
 ) -> ConsoleScene {
     let auth = state.auth();
     let mut scene = ConsoleScene::new(state.route.area.slug(), state.route.area.label());
@@ -283,6 +287,7 @@ pub fn build_console_scene_for_skin(
     if !is_public_anon_ci {
         scene.subviews = build_subview_tabs(state, &auth);
         scene.repo_selector = build_repo_selector(state, &auth);
+        scene.app_selector = build_app_selector(state, &auth);
     }
 
     // 7. Area & sub-view projection across all 8 canonical areas & 27 sub-views.
@@ -290,11 +295,19 @@ pub fn build_console_scene_for_skin(
         SubView::Dashboard(DashboardSubView::Overview) => {
             build_dashboard_sections(state, &auth, &mut scene);
         }
-        SubView::Ci(ci) => build_ci_sections(skin, state, &auth, ci, is_public_anon_ci, &mut scene),
+        SubView::Ci(ci) => build_ci_sections(
+            skin,
+            state,
+            &auth,
+            ci,
+            is_public_anon_ci,
+            viewport,
+            &mut scene,
+        ),
         SubView::Cd(cd) => build_cd_sections(state, &auth, cd, &mut scene),
         SubView::AbDeploy(ab) => build_ab_sections(state, &auth, ab, &mut scene),
         SubView::Repository(repo) => build_repo_sections(state, &auth, repo, &mut scene),
-        SubView::Observability(obs) => build_observe_sections(state, obs, skin, &mut scene),
+        SubView::Observability(obs) => build_observe_sections(state, &auth, obs, skin, &mut scene),
         SubView::ModelRunner(mr) => build_model_runner_sections(state, mr, &mut scene),
         SubView::Platform(plat) => build_platform_sections(state, &auth, plat, &mut scene),
     }
@@ -886,14 +899,9 @@ fn build_subview_tabs(state: &ConsoleState, auth: &AuthState) -> Vec<SubViewTab>
 }
 
 fn build_repo_selector(state: &ConsoleState, auth: &AuthState) -> Option<RepoSelector> {
-    if matches!(
-        state.route.area,
-        Area::Dashboard | Area::Observability | Area::ModelRunner | Area::Platform
-    ) || matches!(
+    if !matches!(
         state.route.subview,
-        SubView::Ci(CiSubView::WorkerNodes | CiSubView::SandboxProfiles)
-            | SubView::Repository(RepositorySubView::CasHealth)
-            | SubView::AbDeploy(AbDeploySubView::ActiveLeases)
+        SubView::Ci(CiSubView::Trainway) | SubView::Cd(_)
     ) || (!router::effective_has_policy(auth, "ci:repos.public.read")
         && !router::effective_has_policy(auth, "ci:repos.private.read"))
     {
@@ -941,6 +949,68 @@ fn build_repo_selector(state: &ConsoleState, auth: &AuthState) -> Option<RepoSel
         next_inner: ActionControl::new("sub-next", "Next Submodule", "sub-next")
             .disabled(inner_total == 0),
     })
+}
+
+fn build_app_selector(state: &ConsoleState, auth: &AuthState) -> Option<ApplicationSelector> {
+    if auth.status != AuthStatus::Active {
+        return None;
+    }
+    match state.route.area {
+        Area::AbDeploy => {
+            let apps = state.ab_applications();
+            let active = state.active_ab_application();
+            let idx = active
+                .as_deref()
+                .and_then(|a| apps.iter().position(|x| x == a));
+            let label = idx
+                .and_then(|i| apps.get(i))
+                .cloned()
+                .unwrap_or_else(|| "No Applications".into());
+            Some(ApplicationSelector {
+                control_id: "c2-app-selector".into(),
+                label,
+                index: idx,
+                total: apps.len(),
+                prev: ActionControl::new("app-prev", "Prev Application", "app-prev")
+                    .disabled(apps.len() <= 1),
+                next: ActionControl::new("app-next", "Next Application", "app-next")
+                    .disabled(apps.len() <= 1),
+                select_all: None,
+            })
+        }
+        Area::Observability => {
+            if matches!(
+                state.route.subview,
+                SubView::Observability(ObservabilitySubView::DataStore)
+            ) {
+                return None;
+            }
+            let apps = state.observed_services();
+            let idx = state
+                .obs_service_filter
+                .as_deref()
+                .and_then(|cur| apps.iter().position(|a| a == cur));
+            let label = idx
+                .and_then(|i| apps.get(i))
+                .cloned()
+                .unwrap_or_else(|| "All Applications".into());
+            Some(ApplicationSelector {
+                control_id: "c2-app-selector".into(),
+                label,
+                index: idx,
+                total: apps.len(),
+                prev: ActionControl::new("app-prev", "Prev Application", "app-prev")
+                    .disabled(apps.is_empty()),
+                next: ActionControl::new("app-next", "Next Application", "app-next")
+                    .disabled(apps.is_empty()),
+                select_all: Some(
+                    ActionControl::new("app-all", "All Applications", "app-all")
+                        .with_pressed(idx.is_none()),
+                ),
+            })
+        }
+        _ => None,
+    }
 }
 
 fn build_login_gate_section(state: &ConsoleState) -> SceneSection {
@@ -1706,16 +1776,79 @@ fn failing_attention_count(state: &ConsoleState) -> usize {
     ci + obs + fleet
 }
 
-fn area_has_active_failure(state: &ConsoleState, area: Area) -> bool {
-    match area {
-        Area::Observability => state.client.view().is_some_and(|v| {
-            v.observe
-                .problems
-                .iter()
-                .any(|p| p.active && !is_non_runtime_daemon_problem(p))
-        }),
-        _ => false,
+fn match_service_area(raw: &str) -> Option<Area> {
+    let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
+    if norm.is_empty() {
+        return None;
     }
+    if norm.contains("mu-registry")
+        || norm.contains("muregist")
+        || norm.contains("registry")
+        || norm.contains("artifact")
+    {
+        return Some(Area::Repository);
+    }
+    if norm.contains("mu-ci") || norm.contains("actionrunner") || norm.contains("action-runner") {
+        return Some(Area::Ci);
+    }
+    if norm.contains("mu-cd") || norm.contains("muconde") || norm.contains("deploy-agent") {
+        return Some(Area::Cd);
+    }
+    if norm.contains("mu-deploy") || norm.contains("ab-deploy") || norm.contains("canary") {
+        return Some(Area::AbDeploy);
+    }
+    if norm.contains("mu-observable")
+        || norm.contains("muobserve")
+        || norm.contains("musentinel")
+        || norm.contains("otel")
+        || norm.contains("duckdb")
+    {
+        return Some(Area::Observability);
+    }
+    if norm.contains("jero-") || norm.contains("k3-") || norm.contains("model-runner") {
+        return Some(Area::ModelRunner);
+    }
+    if norm.contains("mu-console")
+        || norm.contains("mu-auth")
+        || norm.contains("platform")
+        || norm.contains("control-plane")
+    {
+        return Some(Area::Platform);
+    }
+    None
+}
+
+/// Attribute a non-CI-inner-step runtime [`SloProblem`] to its owning [`Area`].
+#[must_use]
+pub fn classify_problem_area(prob: &SloProblem) -> Option<Area> {
+    if is_non_runtime_daemon_problem(prob) {
+        return None;
+    }
+    match_service_area(&prob.impacted_entity)
+        .or_else(|| match_service_area(&prob.root_cause_service))
+        .or_else(|| {
+            prob.affected_services
+                .iter()
+                .find_map(|svc| match_service_area(svc))
+        })
+        .or_else(|| matches!(prob.category, ProblemCategory::CanaryTaint).then_some(Area::AbDeploy))
+}
+
+fn active_runtime_problems_for_area(view: &ViewModel, area: Area) -> Vec<&SloProblem> {
+    view.observe
+        .problems
+        .iter()
+        .filter(|p| {
+            p.active && !is_non_runtime_daemon_problem(p) && classify_problem_area(p) == Some(area)
+        })
+        .collect()
+}
+
+fn area_has_active_failure(state: &ConsoleState, area: Area) -> bool {
+    state
+        .client
+        .view()
+        .is_some_and(|v| !active_runtime_problems_for_area(v, area).is_empty())
 }
 
 fn subsystem_status_and_tone(
@@ -1748,29 +1881,51 @@ fn subsystem_status_and_tone(
     }
 }
 
+fn concise_area_problem_detail(problems: &[&SloProblem]) -> Option<String> {
+    let head = problems.first()?;
+    let label = if !head.title.trim().is_empty() {
+        head.title.trim()
+    } else if !head.summary.trim().is_empty() {
+        head.summary.trim()
+    } else {
+        head.problem_id.as_str()
+    };
+    if problems.len() > 1 {
+        Some(format!("{label} (+{} more)", problems.len() - 1))
+    } else {
+        Some(label.to_owned())
+    }
+}
+
 fn subsystem_permitted_detail(
     state: &ConsoleState,
     area: Area,
     entry: Option<&SubsystemHealthEntry>,
 ) -> String {
     let view = state.client.view();
+    let area_problems = view
+        .map(|v| active_runtime_problems_for_area(v, area))
+        .unwrap_or_default();
     if let Some(e) = entry {
-        let obs_override = area == Area::Observability
-            && view.is_some_and(|v| {
-                e.summary.is_empty()
-                    || e.summary.eq_ignore_ascii_case("operational")
-                    || v.observe
-                        .problems
-                        .iter()
-                        .any(|p| p.active && !is_suppressed_obs_problem(p))
-            });
-        if !e.summary.is_empty() && !obs_override {
+        let should_override = if area == Area::Observability {
+            e.summary.is_empty()
+                || e.summary.eq_ignore_ascii_case("operational")
+                || !area_problems.is_empty()
+        } else {
+            e.summary.is_empty() || e.summary.eq_ignore_ascii_case("operational")
+        };
+        if !e.summary.is_empty() && !should_override {
             return e.summary.clone();
         }
     }
     let Some(view) = view else {
         return "Idle".into();
     };
+    if area != Area::Observability {
+        if let Some(detail) = concise_area_problem_detail(&area_problems) {
+            return detail;
+        }
+    }
     match area {
         Area::Ci => format!("{} visible job(s)", state.visible_ci_jobs().len()),
         Area::Cd => format!("{} CD run(s)", view.cd_runs.len()),
@@ -1780,27 +1935,18 @@ fn subsystem_permitted_detail(
         ),
         Area::Repository => format!("{} package(s)", view.registry.packages.len()),
         Area::Observability => {
-            let active_problems = view
-                .observe
-                .problems
-                .iter()
-                .filter(|p| p.active && !is_suppressed_obs_problem(p))
-                .count();
+            let active_problems = area_problems.len();
+            let logs_summary = match view.observe.log_window.total_matched {
+                Some(total) => format!("{}/{total} logs", view.observe.logs.len()),
+                None => format!("{} logs", view.observe.logs.len()),
+            };
             if active_problems > 0 {
-                let logs_summary = match view.observe.log_window.total_matched {
-                    Some(total) => format!("{}/{total} logs", view.observe.logs.len()),
-                    None => format!("{} logs", view.observe.logs.len()),
-                };
                 format!(
                     "{logs_summary} · {} traces · {} metrics · {active_problems} active SLO problem(s)",
                     view.observe.traces.len(),
                     view.observe.metrics.len(),
                 )
             } else {
-                let logs_summary = match view.observe.log_window.total_matched {
-                    Some(total) => format!("{}/{total} logs", view.observe.logs.len()),
-                    None => format!("{} logs", view.observe.logs.len()),
-                };
                 format!(
                     "{logs_summary} · {} traces · {} metrics",
                     view.observe.traces.len(),
@@ -1817,14 +1963,13 @@ fn subsystem_permitted_detail(
     }
 }
 
-const WF_SCORECARDS_PAGE_SIZE: usize = 8;
-
 fn build_ci_sections(
     skin: ConsoleSkin,
     state: &ConsoleState,
     auth: &AuthState,
     subview: CiSubView,
     is_public_anon: bool,
+    viewport: SceneViewport,
     scene: &mut ConsoleScene,
 ) {
     if is_public_anon || matches!(subview, CiSubView::QueueLogs) {
@@ -1833,14 +1978,19 @@ fn build_ci_sections(
     }
     match subview {
         CiSubView::QueueLogs => unreachable!(),
-        CiSubView::Scorecards => build_ci_scorecards(skin, state, scene),
+        CiSubView::Scorecards => build_ci_scorecards(skin, state, viewport, scene),
         CiSubView::Trainway => build_ci_trainway(state, auth, scene),
         CiSubView::WorkerNodes => build_ci_worker_nodes(state, scene),
         CiSubView::SandboxProfiles => build_ci_sandboxes(state, scene),
     }
 }
 
-fn build_ci_scorecards(skin: ConsoleSkin, state: &ConsoleState, scene: &mut ConsoleScene) {
+fn build_ci_scorecards(
+    skin: ConsoleSkin,
+    state: &ConsoleState,
+    viewport: SceneViewport,
+    scene: &mut ConsoleScene,
+) {
     let ordered = state.ordered_carousel_repos();
     let jobs = state.visible_ci_jobs();
     let active_repo = state.route.repo.as_ref().or_else(|| {
@@ -1849,12 +1999,18 @@ fn build_ci_scorecards(skin: ConsoleSkin, state: &ConsoleState, scene: &mut Cons
             .view()
             .and_then(|v| v.selection.as_ref().map(|s| &s.repo))
     });
-    let (start, limit) = match skin {
-        ConsoleSkin::Html => (0_usize, ordered.len()),
+    let (start, limit, wf_page, wf_total_pages) = match skin {
+        ConsoleSkin::Html => (0_usize, ordered.len(), 0_usize, 1_usize),
         ConsoleSkin::Wireframe => {
-            let total_pages = ordered.len().div_ceil(WF_SCORECARDS_PAGE_SIZE).max(1);
+            let page_size = state
+                .scorecard_cards_per_page_for(mu_console_layout::Viewport::new(
+                    viewport.width,
+                    viewport.height,
+                ))
+                .max(1);
+            let total_pages = ordered.len().div_ceil(page_size).max(1);
             let page = (state.carousel_page as usize).min(total_pages - 1);
-            (page * WF_SCORECARDS_PAGE_SIZE, WF_SCORECARDS_PAGE_SIZE)
+            (page * page_size, page_size, page, total_pages)
         }
     };
     let mut sec = SceneSection::new("sec-ci-scorecards", "CI Scorecards Carousel");
@@ -1891,6 +2047,17 @@ fn build_ci_scorecards(skin: ConsoleSkin, state: &ConsoleState, scene: &mut Cons
                 .with_pressed(is_selected),
             ),
         }));
+    }
+    if skin == ConsoleSkin::Wireframe && wf_total_pages > 1 {
+        sec = sec.with_pagination(Pagination {
+            current_page: u32::try_from(wf_page + 1).unwrap_or(1),
+            total_pages: u32::try_from(wf_total_pages).unwrap_or(1),
+            total_items: Some(u32::try_from(ordered.len()).unwrap_or(u32::MAX)),
+            prev: ActionControl::new("carousel-prev", "Prev", "carousel-prev")
+                .disabled(wf_page == 0),
+            next: ActionControl::new("carousel-next", "Next", "carousel-next")
+                .disabled(wf_page + 1 >= wf_total_pages),
+        });
     }
     if ordered.is_empty() && !state.filter_query.trim().is_empty() {
         sec = sec.with_component(SceneComponent::KeyValueList(KeyValueList {
@@ -2320,6 +2487,22 @@ fn build_ci_stage_checklist(
     }
 }
 
+fn redacted_mode_control(control_id: &str, required_policy: &str) -> ActionControl {
+    ActionControl::new(control_id, "Redacted", control_id)
+        .with_tone(SemanticTone::Warn)
+        .with_attr("data-redacted-mode", "true")
+        .with_aria_label(format!(
+            "Redacted mode: paths and hosts masked without {required_policy} or {POLICY_SYSTEM_UNREDACTED_READ}"
+        ))
+        .with_attr(
+            "title",
+            format!(
+                "Redacted mode — paths and hosts masked (requires {required_policy} or {POLICY_SYSTEM_UNREDACTED_READ})"
+            ),
+        )
+        .disabled(true)
+}
+
 fn build_ci_log_component(
     state: &ConsoleState,
     auth: &AuthState,
@@ -2353,6 +2536,22 @@ fn build_ci_log_component(
                 action: None,
             })
             .collect();
+        let mut controls = vec![ActionControl::new(
+            "ci-log-follow-toggle",
+            if state.follow_log {
+                "Follow: On"
+            } else {
+                "Follow: Off"
+            },
+            "ci-log-follow-toggle",
+        )
+        .with_pressed(state.follow_log)];
+        if !auth.has_unredacted_read(POLICY_CI_UNREDACTED_READ) {
+            controls.push(redacted_mode_control(
+                "ci-logs-redacted",
+                POLICY_CI_UNREDACTED_READ,
+            ));
+        }
         return Some(SceneComponent::LogViewer(LogViewer {
             id: "ci-job-raw-logs".into(),
             title: format!("Job #{} Build Output", job.job_id),
@@ -2360,16 +2559,7 @@ fn build_ci_log_component(
             wrap: true,
             stream_id: Some(format!("ci-{}", job.job_id)),
             entries,
-            controls: vec![ActionControl::new(
-                "ci-log-follow-toggle",
-                if state.follow_log {
-                    "Follow: On"
-                } else {
-                    "Follow: Off"
-                },
-                "ci-log-follow-toggle",
-            )
-            .with_pressed(state.follow_log)],
+            controls,
             pagination: None,
         }));
     }
@@ -2554,7 +2744,7 @@ fn retain_matching_kv(entries: &mut Vec<KeyValueEntry>, filter_query: &str) {
 
 fn build_cd_sections(
     state: &ConsoleState,
-    _auth: &AuthState,
+    auth: &AuthState,
     subview: CdSubView,
     scene: &mut ConsoleScene,
 ) {
@@ -2564,9 +2754,9 @@ fn build_cd_sections(
         format!("Continuous Delivery · {}", SubView::Cd(subview).label()),
     );
     sec = match subview {
-        CdSubView::Runs => {
-            sec.with_component(SceneComponent::PlatformPanel(build_cd_runs_panel(state)))
-        }
+        CdSubView::Runs => sec.with_component(SceneComponent::PlatformPanel(build_cd_runs_panel(
+            state, auth,
+        ))),
         CdSubView::Pipelines => {
             sec.with_component(SceneComponent::TableGrid(build_cd_pipelines_table(state)))
         }
@@ -2574,9 +2764,10 @@ fn build_cd_sections(
     scene.sections.push(sec);
 }
 
-fn build_cd_runs_panel(state: &ConsoleState) -> PlatformPanel {
+fn build_cd_runs_panel(state: &ConsoleState, auth: &AuthState) -> PlatformPanel {
     let can_repo = state.can_access_area(Area::Repository);
     let can_ab = state.can_access_area(Area::AbDeploy);
+    let redacted = !auth.has_unredacted_read(POLICY_CD_UNREDACTED_READ);
     let mut entries = vec![KeyValueEntry {
         key: "Policy".into(),
         value: "Read-only diagnosis".into(),
@@ -2585,6 +2776,18 @@ fn build_cd_runs_panel(state: &ConsoleState) -> PlatformPanel {
         mono: false,
         action: None,
     }];
+    if redacted {
+        entries.push(KeyValueEntry {
+            key: "Log Redaction".into(),
+            value: "Redacted mode".into(),
+            detail: Some(format!(
+                "Paths and hosts masked without {POLICY_CD_UNREDACTED_READ} or {POLICY_SYSTEM_UNREDACTED_READ}."
+            )),
+            tone: SemanticTone::Warn,
+            mono: false,
+            action: None,
+        });
+    }
     let mut matched = 0_usize;
     if let Some(v) = state.client.view() {
         for run in &v.cd_runs {
@@ -2636,28 +2839,35 @@ fn build_cd_runs_panel(state: &ConsoleState) -> PlatformPanel {
     if matched == 0 && !state.filter_query.trim().is_empty() {
         entries.push(filter_empty_kv_entry());
     }
+    let mut controls = vec![
+        ActionControl::new(
+            format!("nav-area:{}", Area::Repository.slug()),
+            "Open Registry",
+            format!("nav-area:{}", Area::Repository.slug()),
+        )
+        .with_area(Area::Repository.slug())
+        .disabled(!can_repo),
+        ActionControl::new(
+            "nav-area:ab-deploy",
+            "Open A|B Deploy",
+            "nav-area:ab-deploy",
+        )
+        .with_area("ab-deploy")
+        .disabled(!can_ab),
+    ];
+    if redacted {
+        controls.push(redacted_mode_control(
+            "cd-logs-redacted",
+            POLICY_CD_UNREDACTED_READ,
+        ));
+    }
     PlatformPanel {
         id: "cd-diagnosis-panel".into(),
         title: "Pinpoint Dependency & Ecosystem Diagnosis".into(),
         summary: Some("Cargo / .NET / Maven publish & artifact staging runs.".into()),
         tone: SemanticTone::Info,
         attributes: entries,
-        controls: vec![
-            ActionControl::new(
-                format!("nav-area:{}", Area::Repository.slug()),
-                "Open Registry",
-                format!("nav-area:{}", Area::Repository.slug()),
-            )
-            .with_area(Area::Repository.slug())
-            .disabled(!can_repo),
-            ActionControl::new(
-                "nav-area:ab-deploy",
-                "Open A|B Deploy",
-                "nav-area:ab-deploy",
-            )
-            .with_area("ab-deploy")
-            .disabled(!can_ab),
-        ],
+        controls,
     }
 }
 
@@ -2740,6 +2950,27 @@ fn build_cd_pipelines_table(state: &ConsoleState) -> TableGrid {
     }
 }
 
+fn active_ab_gate(state: &ConsoleState) -> Option<&DeploymentGate> {
+    let view = state.client.view()?;
+    if let Some(app) = state.active_ab_application() {
+        if let Some(g) = view
+            .gate
+            .as_ref()
+            .filter(|g| ConsoleState::ab_app_key(&g.service, &g.repo, &g.deployment_id) == app)
+        {
+            return Some(g);
+        }
+        if let Some(g) = view
+            .ab_deployments
+            .iter()
+            .find(|g| ConsoleState::ab_app_key(&g.service, &g.repo, &g.deployment_id) == app)
+        {
+            return Some(g);
+        }
+    }
+    view.gate.as_ref()
+}
+
 fn build_ab_sections(
     state: &ConsoleState,
     auth: &AuthState,
@@ -2749,7 +2980,7 @@ fn build_ab_sections(
     let sec = match subview {
         AbDeploySubView::IntegrationGate => build_ab_gate_section(state, auth),
         AbDeploySubView::DeploymentsSlots => build_ab_slots_section(state, auth),
-        AbDeploySubView::GateTestLogs => build_ab_gate_logs_section(state),
+        AbDeploySubView::GateTestLogs => build_ab_gate_logs_section(state, auth),
         AbDeploySubView::ActiveLeases => build_ab_leases_section(state, auth),
     };
     scene.sections.push(sec);
@@ -2757,7 +2988,7 @@ fn build_ab_sections(
 
 fn build_ab_gate_section(state: &ConsoleState, auth: &AuthState) -> SceneSection {
     let can_rollback = auth.has_policy("ab:rollback");
-    let gate = state.client.view().and_then(|v| v.gate.as_ref());
+    let gate = active_ab_gate(state);
     let items: Vec<GateItem> = if let Some(g) = gate {
         if g.tests.is_empty()
             && !router::effective_has_policy(auth, "ab:gate.logs.read")
@@ -2838,7 +3069,7 @@ fn build_ab_gate_section(state: &ConsoleState, auth: &AuthState) -> SceneSection
 
 fn build_ab_slots_section(state: &ConsoleState, auth: &AuthState) -> SceneSection {
     let can_rollback = auth.has_policy("ab:rollback");
-    let gate = state.client.view().and_then(|v| v.gate.as_ref());
+    let gate = active_ab_gate(state);
     let cells = if let Some(g) = gate {
         let val_a = if g.restore_slot == Slot::A {
             "Active / Restore"
@@ -2906,9 +3137,9 @@ fn build_ab_slots_section(state: &ConsoleState, auth: &AuthState) -> SceneSectio
     )
 }
 
-fn build_ab_gate_logs_section(state: &ConsoleState) -> SceneSection {
+fn build_ab_gate_logs_section(state: &ConsoleState, auth: &AuthState) -> SceneSection {
     // Separate `ab:gate-logs.read`-gated permission tab (#56).
-    let gate = state.client.view().and_then(|v| v.gate.as_ref());
+    let gate = active_ab_gate(state);
     let entries: Vec<LogEntry> = gate
         .and_then(|g| g.tests.get(state.selected_test_idx))
         .and_then(|t| t.log_excerpt.as_deref())
@@ -2929,6 +3160,14 @@ fn build_ab_gate_logs_section(state: &ConsoleState) -> SceneSection {
                 .collect()
         })
         .unwrap_or_default();
+    let controls = if auth.has_unredacted_read(POLICY_AB_UNREDACTED_READ) {
+        Vec::new()
+    } else {
+        vec![redacted_mode_control(
+            "ab-logs-redacted",
+            POLICY_AB_UNREDACTED_READ,
+        )]
+    };
     SceneSection::new("sec-ab-gate-logs", "Integration Gate Test Logs").with_component(
         SceneComponent::LogViewer(LogViewer {
             id: "ab-gate-log-viewer".into(),
@@ -2937,7 +3176,7 @@ fn build_ab_gate_logs_section(state: &ConsoleState) -> SceneSection {
             wrap: true,
             stream_id: Some("ab-gate-logs".into()),
             entries,
-            controls: vec![],
+            controls,
             pagination: None,
         }),
     )
@@ -2945,12 +3184,20 @@ fn build_ab_gate_logs_section(state: &ConsoleState) -> SceneSection {
 
 fn build_ab_leases_section(state: &ConsoleState, auth: &AuthState) -> SceneSection {
     let can_rollback = auth.has_policy("ab:rollback");
+    let active_app = state.active_ab_application();
+    let active_dep_id = active_ab_gate(state).map(|g| g.deployment_id.as_str());
     let rows: Vec<TableRow> = state
         .client
         .view()
         .map(|v| {
             v.leases
                 .iter()
+                .filter(|l| {
+                    active_app.as_deref().is_none_or(|app| {
+                        l.service.trim().eq_ignore_ascii_case(app)
+                            || active_dep_id.is_some_and(|dep| l.deployment_id == dep)
+                    })
+                })
                 .filter(|l| {
                     let slots = format!("{:?} -> {:?}", l.active_slot, l.candidate_slot);
                     let hay = format!("{} {} {} {slots}", l.service, l.lease_id, l.deployment_id);
@@ -3431,30 +3678,6 @@ fn matches_obs_service(selected: Option<&str>, candidate: &str) -> bool {
     selected.is_none_or(|svc| service_filter_matches(svc, candidate))
 }
 
-fn build_obs_service_bar(state: &ConsoleState, services: &[String]) -> PlatformPanel {
-    PlatformPanel {
-        id: "obs-service-filter".into(),
-        title: "Service Scope".into(),
-        summary: Some(
-            state
-                .obs_service_filter
-                .clone()
-                .unwrap_or_else(|| "All Services".into()),
-        ),
-        tone: SemanticTone::Info,
-        attributes: vec![],
-        controls: vec![
-            ActionControl::new("obs-service-prev", "Prev Service", "obs-service-prev")
-                .disabled(services.is_empty()),
-            ActionControl::new("obs-service-next", "Next Service", "obs-service-next")
-                .disabled(services.is_empty()),
-            ActionControl::new("obs-service-clear", "Clear", "obs-service-clear")
-                .with_aria_label("All Services")
-                .disabled(state.obs_service_filter.is_none()),
-        ],
-    }
-}
-
 fn build_obs_smartscape_filter_bar(state: &ConsoleState) -> StatusMatrix {
     let cells = [
         ("obs-sf-all", "obs-smartscape-filter:all", "All", 0),
@@ -3499,19 +3722,11 @@ fn build_obs_smartscape_filter_bar(state: &ConsoleState) -> StatusMatrix {
 
 fn build_observe_sections(
     state: &ConsoleState,
+    auth: &AuthState,
     subview: ObservabilitySubView,
     skin: ConsoleSkin,
     scene: &mut ConsoleScene,
 ) {
-    let services = state.observed_services();
-    let is_service_scoped = !matches!(subview, ObservabilitySubView::DataStore);
-    if is_service_scoped && !services.is_empty() {
-        scene.sections.push(
-            SceneSection::new("sec-obs-service-filter", "Service Filter").with_component(
-                SceneComponent::PlatformPanel(build_obs_service_bar(state, &services)),
-            ),
-        );
-    }
     let mut sec = SceneSection::new(
         "sec-observe",
         format!(
@@ -3522,7 +3737,7 @@ fn build_observe_sections(
     sec = match subview {
         ObservabilitySubView::Metrics => build_obs_metrics_components(state, sec),
         ObservabilitySubView::Logs => sec.with_component(SceneComponent::LogViewer(
-            build_obs_logs_viewer(state, skin),
+            build_obs_logs_viewer(state, auth, skin),
         )),
         ObservabilitySubView::PurePath => {
             sec.with_component(SceneComponent::TableGrid(build_obs_purepath_table(state)))
@@ -3645,7 +3860,7 @@ fn build_observe_log_entries(
         .collect()
 }
 
-fn build_obs_logs_viewer(state: &ConsoleState, skin: ConsoleSkin) -> LogViewer {
+fn build_obs_logs_viewer(state: &ConsoleState, auth: &AuthState, skin: ConsoleSkin) -> LogViewer {
     let (all_entries, window, raw_len) = state
         .client
         .view()
@@ -3737,6 +3952,12 @@ fn build_obs_logs_viewer(state: &ConsoleState, skin: ConsoleSkin) -> LogViewer {
             "obs-logs-latest",
             label,
             "obs-logs-latest",
+        ));
+    }
+    if !auth.has_unredacted_read(POLICY_OBS_UNREDACTED_READ) {
+        controls.push(redacted_mode_control(
+            "obs-logs-redacted",
+            POLICY_OBS_UNREDACTED_READ,
         ));
     }
 
@@ -5299,7 +5520,7 @@ mod tests {
         let mut st = test_state_with_vm("#/ci/scorecards", vm);
         assert!(build_console_scene(&st, SceneViewport::DESKTOP)
             .repo_selector
-            .is_some());
+            .is_none());
 
         for sv in ObservabilitySubView::ALL {
             st.select_subview(SubView::Observability(sv));
@@ -5313,9 +5534,16 @@ mod tests {
 
         for sv in [
             SubView::Dashboard(DashboardSubView::Overview),
+            SubView::Ci(CiSubView::Scorecards),
+            SubView::Ci(CiSubView::QueueLogs),
             SubView::Ci(CiSubView::WorkerNodes),
             SubView::Ci(CiSubView::SandboxProfiles),
+            SubView::Repository(RepositorySubView::Packages),
+            SubView::Repository(RepositorySubView::CanaryTaints),
             SubView::Repository(RepositorySubView::CasHealth),
+            SubView::AbDeploy(AbDeploySubView::IntegrationGate),
+            SubView::AbDeploy(AbDeploySubView::DeploymentsSlots),
+            SubView::AbDeploy(AbDeploySubView::GateTestLogs),
             SubView::AbDeploy(AbDeploySubView::ActiveLeases),
             SubView::ModelRunner(ModelRunnerSubView::RuntimeQueue),
             SubView::Platform(PlatformSubView::Maintenance),
@@ -5332,8 +5560,7 @@ mod tests {
         for sv in [
             SubView::Ci(CiSubView::Trainway),
             SubView::Cd(CdSubView::Runs),
-            SubView::AbDeploy(AbDeploySubView::IntegrationGate),
-            SubView::Repository(RepositorySubView::Packages),
+            SubView::Cd(CdSubView::Pipelines),
         ] {
             st.select_subview(sv);
             assert!(
@@ -5928,15 +6155,21 @@ mod tests {
         assert_eq!(lv.entries.len(), 1);
         assert_eq!(lv.entries[0].line_no, Some(2));
 
-        // Observability: Smartscape layer filter + service filter + Ingress table.
+        // Observability: Smartscape layer filter + ApplicationSelector + Ingress table.
         st.set_filter_query("", 20);
         st.select_subview(SubView::Observability(ObservabilitySubView::Smartscape));
         st.activate_target("obs-smartscape-filter:hosts");
         let sc_hosts = build_console_scene(&st, SceneViewport::DESKTOP);
-        assert!(sc_hosts
+        assert!(!sc_hosts
             .sections
             .iter()
             .any(|s| s.id == "sec-obs-service-filter"));
+        let app_sel = sc_hosts
+            .app_selector
+            .as_ref()
+            .expect("Observability app_selector");
+        assert_eq!(app_sel.control_id, "c2-app-selector");
+        assert!(app_sel.select_all.is_some());
         let hosts_sec = sc_hosts
             .sections
             .iter()
@@ -5949,7 +6182,7 @@ mod tests {
         assert_eq!(ss_hosts.rows[0].id, "host-a");
 
         st.activate_target("obs-smartscape-filter:all");
-        st.activate_target("obs-service-next");
+        st.activate_target("app-next");
         st.select_subview(SubView::Observability(ObservabilitySubView::Ingress));
         let sc_ing = build_console_scene(&st, SceneViewport::DESKTOP);
         let ing_sec = sc_ing
@@ -5962,7 +6195,7 @@ mod tests {
         };
         assert_eq!(ing_tbl.rows.len(), 1);
         assert_eq!(ing_tbl.rows[0].id, "ing-rt-gw");
-        st.activate_target("obs-service-clear");
+        st.activate_target("app-all");
         assert!(st.obs_service_filter.is_none());
 
         // Registry: sha256_prefix + Tainted matching.
@@ -6151,23 +6384,29 @@ mod tests {
             );
         }
 
-        for hidden_area in [Area::Dashboard, Area::ModelRunner, Area::Platform] {
+        for hidden_area in [
+            Area::Dashboard,
+            Area::AbDeploy,
+            Area::Repository,
+            Area::ModelRunner,
+            Area::Platform,
+        ] {
             let _ = st.select_area(hidden_area);
             let scene = build_console_scene(&st, SceneViewport::DESKTOP);
             assert!(
                 scene.repo_selector.is_none(),
-                "{hidden_area:?} must omit repo_selector"
+                "{hidden_area:?} default subview must omit repo_selector"
             );
         }
 
-        for visible_area in [Area::Ci, Area::Cd, Area::AbDeploy, Area::Repository] {
-            let _ = st.select_area(visible_area);
-            let scene = build_console_scene(&st, SceneViewport::DESKTOP);
-            assert!(
-                scene.repo_selector.is_some(),
-                "{visible_area:?} must include repo_selector"
-            );
-        }
+        let _ = st.select_subview(SubView::Ci(CiSubView::Trainway));
+        assert!(build_console_scene(&st, SceneViewport::DESKTOP)
+            .repo_selector
+            .is_some());
+        let _ = st.select_area(Area::Cd);
+        assert!(build_console_scene(&st, SceneViewport::DESKTOP)
+            .repo_selector
+            .is_some());
     }
 
     #[test]
@@ -6446,8 +6685,7 @@ mod tests {
                 r
             })
             .collect();
-        // Place a failing repository late alphabetically so ordered_carousel_repos() promotes it
-        // ahead of filtered_repos()[0].
+        // Failing status must NOT jump repo-10 ahead of alphabetical repo-00..repo-09.
         repos[10].status = RepoStatus::Failing;
         repos[10].score = 40;
 
@@ -6468,7 +6706,7 @@ mod tests {
         };
         st.on_worker_frame(&encode(&DataEvent::Snapshot(vm)).expect("encode vm"));
 
-        // HtmlCoreSkin renders all 12 scorecards; WireframeSkin slices 8 per carousel page.
+        // HtmlCoreSkin renders all 12 scorecards without carousel pagination.
         let html_scene =
             build_console_scene_for_skin(ConsoleSkin::Html, &st, SceneViewport::DESKTOP);
         let html_sec = html_scene
@@ -6477,48 +6715,74 @@ mod tests {
             .find(|s| s.id == "sec-ci-scorecards")
             .expect("sec-ci-scorecards");
         assert_eq!(html_sec.components.len(), 12);
+        assert!(html_sec.pagination.is_none());
 
+        // WireframeSkin computes viewport-adaptive page capacity across multiple viewports.
         st.skin = ConsoleSkin::Wireframe;
-        let wf_p0 =
-            build_console_scene_for_skin(ConsoleSkin::Wireframe, &st, SceneViewport::DESKTOP);
-        assert_eq!(
-            wf_p0
-                .sections
-                .iter()
-                .find(|s| s.id == "sec-ci-scorecards")
-                .expect("sec-ci-scorecards")
-                .components
-                .len(),
-            8
-        );
-        st.carousel_page = 1;
-        let wf_p1 =
-            build_console_scene_for_skin(ConsoleSkin::Wireframe, &st, SceneViewport::DESKTOP);
-        assert_eq!(
-            wf_p1
-                .sections
-                .iter()
-                .find(|s| s.id == "sec-ci-scorecards")
-                .expect("sec-ci-scorecards")
-                .components
-                .len(),
-            4
-        );
+        for &(w, h) in &[
+            (375.0_f64, 667.0_f64),
+            (480.0, 800.0),
+            (1024.0, 768.0),
+            (1920.0, 1080.0),
+        ] {
+            let vp = SceneViewport::new(w, h);
+            let layout_vp = mu_console_layout::Viewport::new(w, h);
+            let cap = st.scorecard_cards_per_page_for(layout_vp).max(1);
+            st.set_viewport(layout_vp, mu_console_layout::SafeArea::ZERO);
+            st.carousel_page = 0;
 
-        // Activating repo-select:0 selects ordered_carousel_repos()[0] (the failing repo-10).
-        let ordered_first = st.ordered_carousel_repos()[0].id.clone();
-        assert_eq!(ordered_first, RepoId::new("LMA1980", "repo-10"));
-        let cmds = st.activate_target("repo-select:0");
-        assert_eq!(
-            cmds,
-            vec![UiCommand::SelectRepo {
-                repo: RepoId::new("LMA1980", "repo-10"),
-                submodule: None,
-            }]
-        );
+            let wf_p0 = build_console_scene_for_skin(ConsoleSkin::Wireframe, &st, vp);
+            let sec0 = wf_p0
+                .sections
+                .iter()
+                .find(|s| s.id == "sec-ci-scorecards")
+                .expect("sec-ci-scorecards");
+            assert_eq!(sec0.components.len(), 12_usize.min(cap), "{w}x{h}");
+            if 12 > cap {
+                let pg0 = sec0.pagination.as_ref().expect("pagination when paged");
+                assert_eq!(pg0.current_page, 1);
+                assert_eq!(
+                    pg0.total_pages,
+                    u32::try_from(12_usize.div_ceil(cap)).unwrap()
+                );
+                assert_eq!(pg0.prev.control_id, "carousel-prev");
+                assert!(pg0.prev.disabled);
+                assert_eq!(pg0.next.control_id, "carousel-next");
+                assert!(!pg0.next.disabled);
+
+                let _ = st.activate_target("carousel-next");
+                assert_eq!(st.carousel_page, 1);
+                let wf_p1 = build_console_scene_for_skin(ConsoleSkin::Wireframe, &st, vp);
+                let sec1 = wf_p1
+                    .sections
+                    .iter()
+                    .find(|s| s.id == "sec-ci-scorecards")
+                    .expect("sec-ci-scorecards");
+                assert_eq!(sec1.components.len(), (12 - cap).min(cap), "{w}x{h}");
+            } else {
+                assert!(
+                    sec0.pagination.is_none(),
+                    "{w}x{h} single page omits pagination"
+                );
+            }
+        }
+
+        // Activating repo-select:10 selects alphabetical repo-10 and transitions to CI > Trainway.
+        st.carousel_page = 0;
+        let ordered = st.ordered_carousel_repos();
+        assert_eq!(ordered[0].id, RepoId::new("LMA1980", "repo-00"));
+        assert_eq!(ordered[10].id, RepoId::new("LMA1980", "repo-10"));
+        let cmds = st.activate_target("repo-select:10");
+        assert!(cmds.contains(&UiCommand::SelectRepo {
+            repo: RepoId::new("LMA1980", "repo-10"),
+            submodule: None,
+        }));
         assert_eq!(st.route.repo, Some(RepoId::new("LMA1980", "repo-10")));
+        assert_eq!(st.route.submodule, None);
+        assert_eq!(st.route.subview, SubView::Ci(CiSubView::Trainway));
         assert_eq!(st.outer_index, 10);
 
+        let _ = st.select_subview(SubView::Ci(CiSubView::Scorecards));
         let selected_scene =
             build_console_scene_for_skin(ConsoleSkin::Html, &st, SceneViewport::DESKTOP);
         let selected_sec = selected_scene
@@ -6526,13 +6790,304 @@ mod tests {
             .iter()
             .find(|s| s.id == "sec-ci-scorecards")
             .expect("sec-ci-scorecards");
-        let SceneComponent::SparklineCard(first_card) = &selected_sec.components[0] else {
+        let SceneComponent::SparklineCard(selected_card) = &selected_sec.components[10] else {
             panic!("expected SparklineCard");
         };
-        assert_eq!(first_card.title, "LMA1980/repo-10");
+        assert_eq!(selected_card.title, "LMA1980/repo-10");
         assert_eq!(
-            first_card.action.as_ref().and_then(|a| a.pressed),
+            selected_card.action.as_ref().and_then(|a| a.pressed),
             Some(true)
         );
+    }
+
+    #[test]
+    fn dashboard_attributes_runtime_problems_to_owning_service_card() {
+        use mu_console_protocol::{SubsystemHealthEntry, SubsystemHealthSummary, SubsystemStatus};
+
+        let mut st = ConsoleState::new();
+        st.init_from_env("#/dashboard/overview", "", None);
+
+        let make_vm = |problems: Vec<SloProblem>| ViewModel {
+            auth: AuthState {
+                status: AuthStatus::Active,
+                github_login: Some("ops".into()),
+                active_policies: vec![
+                    "system:dashboard.read".into(),
+                    "ci:queue.read".into(),
+                    "cd:runs.read".into(),
+                    "ab:slots.read".into(),
+                    "reg:packages.read".into(),
+                    "obs:problems.read".into(),
+                    "mr:models.read".into(),
+                    "platform:roles.read".into(),
+                ],
+                ..AuthState::default()
+            },
+            subsystem_health: SubsystemHealthSummary {
+                ci: SubsystemHealthEntry {
+                    status: SubsystemStatus::Live,
+                    summary: "Operational".into(),
+                    ..SubsystemHealthEntry::default()
+                },
+                cd: SubsystemHealthEntry {
+                    status: SubsystemStatus::Live,
+                    summary: "Operational".into(),
+                    ..SubsystemHealthEntry::default()
+                },
+                ab_deploy: SubsystemHealthEntry {
+                    status: SubsystemStatus::Live,
+                    summary: "Operational".into(),
+                    ..SubsystemHealthEntry::default()
+                },
+                repository: SubsystemHealthEntry {
+                    status: SubsystemStatus::Live,
+                    summary: "Operational".into(),
+                    ..SubsystemHealthEntry::default()
+                },
+                observability: SubsystemHealthEntry {
+                    status: SubsystemStatus::Live,
+                    summary: "Operational".into(),
+                    ..SubsystemHealthEntry::default()
+                },
+                model_runner: SubsystemHealthEntry {
+                    status: SubsystemStatus::Live,
+                    summary: "Operational".into(),
+                    ..SubsystemHealthEntry::default()
+                },
+                platform: SubsystemHealthEntry {
+                    status: SubsystemStatus::Live,
+                    summary: "Operational".into(),
+                    ..SubsystemHealthEntry::default()
+                },
+                updated_at_ms: 1_000,
+            },
+            observe: mu_console_protocol::ObserveView {
+                problems,
+                ..mu_console_protocol::ObserveView::default()
+            },
+            ..ViewModel::default()
+        };
+
+        // 1. Causal degradation on mu-registry marks dash-card:repository Degraded while
+        //    keeping dash-card:observability and dash-card:platform Live across both skins.
+        let reg_prob = SloProblem {
+            problem_id: "PROB-REG-1".into(),
+            title: "Causal Degradation on mu-registry: Root Cause in mu-registry".into(),
+            category: ProblemCategory::ErrorRateSpike,
+            severity: "error".into(),
+            impacted_entity: "mu-registry".into(),
+            root_cause_service: "mu-registry".into(),
+            active: true,
+            ..SloProblem::default()
+        };
+        assert_eq!(classify_problem_area(&reg_prob), Some(Area::Repository));
+
+        st.on_worker_frame(&encode(&DataEvent::Snapshot(make_vm(vec![reg_prob]))).expect("vm"));
+        for skin in [ConsoleSkin::Html, ConsoleSkin::Wireframe] {
+            let scene = build_console_scene_for_skin(skin, &st, SceneViewport::DESKTOP);
+            let sec = scene
+                .sections
+                .iter()
+                .find(|s| s.id == "sec-dash-applications")
+                .expect("Services section");
+            assert_eq!(sec.title, "Services");
+            let SceneComponent::StatusMatrix(mat) = &sec.components[0] else {
+                panic!("expected StatusMatrix");
+            };
+            assert_eq!(mat.title, "Service Status");
+            let reg_cell = mat
+                .cells
+                .iter()
+                .find(|c| c.id == "dash-card:registry")
+                .unwrap();
+            assert_eq!(reg_cell.value, "Degraded");
+            assert_eq!(reg_cell.tone, SemanticTone::Fail);
+            assert_eq!(
+                reg_cell.detail.as_deref(),
+                Some("Causal Degradation on mu-registry: Root Cause in mu-registry")
+            );
+            let obs_cell = mat
+                .cells
+                .iter()
+                .find(|c| c.id == "dash-card:observability")
+                .unwrap();
+            assert_eq!(obs_cell.value, "Live");
+            assert_eq!(obs_cell.tone, SemanticTone::Pass);
+            let plat_cell = mat
+                .cells
+                .iter()
+                .find(|c| c.id == "dash-card:platform")
+                .unwrap();
+            assert_eq!(plat_cell.value, "Live");
+            assert_eq!(plat_cell.tone, SemanticTone::Pass);
+        }
+
+        // 2. Runtime problem on mu-observable-hub degrades Observability only.
+        let obs_prob = SloProblem {
+            problem_id: "PROB-OBS-1".into(),
+            title: "DuckDB query stall on mu-observable-hub".into(),
+            category: ProblemCategory::LatencyRegression,
+            severity: "critical".into(),
+            impacted_entity: "mu-observable-hub".into(),
+            active: true,
+            ..SloProblem::default()
+        };
+        assert_eq!(classify_problem_area(&obs_prob), Some(Area::Observability));
+        st.on_worker_frame(&encode(&DataEvent::Snapshot(make_vm(vec![obs_prob]))).expect("vm2"));
+        let scene2 = build_console_scene(&st, SceneViewport::DESKTOP);
+        let sec2 = scene2
+            .sections
+            .iter()
+            .find(|s| s.id == "sec-dash-applications")
+            .unwrap();
+        let SceneComponent::StatusMatrix(mat2) = &sec2.components[0] else {
+            panic!("expected StatusMatrix");
+        };
+        assert_eq!(mat2.cells[3].value, "Live"); // Registry
+        assert_eq!(mat2.cells[4].value, "Degraded"); // Observability
+        assert_eq!(mat2.cells[4].tone, SemanticTone::Fail);
+    }
+
+    #[test]
+    fn redacted_mode_cue_surfaces_without_unredacted_read_and_clears_when_granted() {
+        use mu_console_protocol::dto::{CdEcosystem, CdRunDto};
+        use mu_console_protocol::{GateOutcome, GateTest, Slot, TestState};
+
+        let base_policies = vec![
+            "system:dashboard.read".into(),
+            "ci:queue.read".into(),
+            "ci:jobs.read".into(),
+            "ci:jobs.logs.read".into(),
+            "cd:runs.read".into(),
+            "ab:slots.read".into(),
+            "ab:gate.logs.read".into(),
+            "obs:logs.read".into(),
+        ];
+        let mk_vm = |policies: Vec<String>| ViewModel {
+            auth: AuthState {
+                status: AuthStatus::Active,
+                github_login: Some("ops".into()),
+                passkey_count: 1,
+                active_policies: policies,
+                ..AuthState::default()
+            },
+            ci_jobs: vec![CiJobSummary {
+                job_id: 401,
+                repo: RepoId::new("LMA1980", "mu-console"),
+                ref_name: "main".into(),
+                queue_state: "passed".into(),
+                raw_log_lines: vec![".../target/debug ok".into()],
+                ..CiJobSummary::default()
+            }],
+            cd_runs: vec![CdRunDto {
+                run_id: "cd-401".into(),
+                ecosystem: CdEcosystem::Cargo,
+                repo: RepoId::new("LMA1980", "mu-console"),
+                ref_name: "main".into(),
+                state: CdRunState::Succeeded,
+                ..CdRunDto::default()
+            }],
+            ab_deployments: vec![DeploymentGate {
+                deployment_id: "dep-401".into(),
+                repo: RepoId::new("LMA1980", "mu-console"),
+                service: "mu-console".into(),
+                artifact_digest: "sha256:401".into(),
+                target_node: "node-a".into(),
+                staged_slot: Slot::B,
+                restore_slot: Slot::A,
+                lease_expires_epoch_ms: 999_000,
+                outcome: GateOutcome::Promoted,
+                rollback_reason: None,
+                tainted: false,
+                tests: vec![GateTest {
+                    name: "it_smoke".into(),
+                    critical: true,
+                    state: TestState::Passed,
+                    duration_ms: 100,
+                    crate_name: None,
+                    log_excerpt: Some(".../healthz 200".into()),
+                }],
+            }],
+            observe: mu_console_protocol::ObserveView {
+                logs: vec![OtelLogEntry {
+                    timestamp_ms: 100,
+                    severity: LogSeverity::Info,
+                    service: "mu-console".into(),
+                    trace_id: "tr-401".into(),
+                    span_id: None,
+                    message: ".../api/health 200".into(),
+                }],
+                ..mu_console_protocol::ObserveView::default()
+            },
+            ..ViewModel::default()
+        };
+
+        let mut st = test_state_with_vm("#/ci/logs", mk_vm(base_policies.clone()));
+        for (sv, expected_id) in [
+            (SubView::Ci(CiSubView::QueueLogs), "ci-logs-redacted"),
+            (SubView::Cd(CdSubView::Runs), "cd-logs-redacted"),
+            (
+                SubView::AbDeploy(AbDeploySubView::GateTestLogs),
+                "ab-logs-redacted",
+            ),
+            (
+                SubView::Observability(ObservabilitySubView::Logs),
+                "obs-logs-redacted",
+            ),
+        ] {
+            let _ = st.select_subview(sv);
+            for skin in [ConsoleSkin::Html, ConsoleSkin::Wireframe] {
+                let sc = build_console_scene_for_skin(skin, &st, SceneViewport::DESKTOP);
+                let has_cue =
+                    sc.sections.iter().any(|sec| {
+                        sec.components.iter().any(|c| match c {
+                            SceneComponent::LogViewer(lv) => lv.controls.iter().any(|ctrl| {
+                                ctrl.control_id == expected_id && ctrl.label == "Redacted"
+                            }),
+                            SceneComponent::PlatformPanel(pp) => pp.controls.iter().any(|ctrl| {
+                                ctrl.control_id == expected_id && ctrl.label == "Redacted"
+                            }),
+                            _ => false,
+                        })
+                    });
+                assert!(has_cue, "{sv:?} ({skin:?}) missing {expected_id}");
+            }
+        }
+
+        let mut unredacted_policies = base_policies;
+        unredacted_policies.push(POLICY_SYSTEM_UNREDACTED_READ.into());
+        st.on_worker_frame(&encode(&DataEvent::Snapshot(mk_vm(unredacted_policies))).expect("vm"));
+        for (sv, expected_id) in [
+            (SubView::Ci(CiSubView::QueueLogs), "ci-logs-redacted"),
+            (SubView::Cd(CdSubView::Runs), "cd-logs-redacted"),
+            (
+                SubView::AbDeploy(AbDeploySubView::GateTestLogs),
+                "ab-logs-redacted",
+            ),
+            (
+                SubView::Observability(ObservabilitySubView::Logs),
+                "obs-logs-redacted",
+            ),
+        ] {
+            let _ = st.select_subview(sv);
+            let sc = build_console_scene(&st, SceneViewport::DESKTOP);
+            let has_cue = sc.sections.iter().any(|sec| {
+                sec.components.iter().any(|c| match c {
+                    SceneComponent::LogViewer(lv) => lv
+                        .controls
+                        .iter()
+                        .any(|ctrl| ctrl.control_id == expected_id),
+                    SceneComponent::PlatformPanel(pp) => pp
+                        .controls
+                        .iter()
+                        .any(|ctrl| ctrl.control_id == expected_id),
+                    _ => false,
+                })
+            });
+            assert!(
+                !has_cue,
+                "{sv:?} must clear {expected_id} when system:unredacted.read held"
+            );
+        }
     }
 }

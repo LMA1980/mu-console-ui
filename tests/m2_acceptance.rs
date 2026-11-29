@@ -997,7 +997,7 @@ fn m2_71_dashboard_orthogonal_split_registry_copy_anonymous_gating_and_tones() {
         problem_id: "slo-1".into(),
         title: "Ingress p99 latency above SLO".into(),
         severity: "critical".into(),
-        impacted_entity: "gateway".into(),
+        impacted_entity: "mu-observable-hub".into(),
         active: true,
         ..SloProblem::default()
     });
@@ -1031,12 +1031,12 @@ fn m2_71_dashboard_orthogonal_split_registry_copy_anonymous_gating_and_tones() {
         .sections
         .iter()
         .find(|s| s.id == "sec-dash-applications")
-        .expect("Applications section");
-    assert_eq!(app_sec.title, "Applications");
+        .expect("Services section");
+    assert_eq!(app_sec.title, "Services");
     let SceneComponent::StatusMatrix(mat) = &app_sec.components[0] else {
         panic!("expected StatusMatrix");
     };
-    assert_eq!(mat.title, "Application Status");
+    assert_eq!(mat.title, "Service Status");
     let labels: Vec<&str> = mat.cells.iter().map(|c| c.label.as_str()).collect();
     assert_eq!(
         labels,
@@ -1067,7 +1067,7 @@ fn m2_71_dashboard_orthogonal_split_registry_copy_anonymous_gating_and_tones() {
         assert!(!out.contains("7 Subsystem Status Cards"));
         assert!(!out.contains("Artifact &amp; Package Store"));
         assert!(!out.contains("CI Build Fabric"));
-        assert!(out.contains("Applications"));
+        assert!(out.contains("Services"));
         assert!(out.contains("Fleet"));
         assert!(out.contains("Cluster Host Nodes"));
         assert!(out.contains("worker-riscv64"));
@@ -1175,11 +1175,11 @@ fn m2_71_dashboard_orthogonal_split_registry_copy_anonymous_gating_and_tones() {
             .iter()
             .find(|b| b.id == "dash-rollup-banner")
             .expect("rollup banner");
-        assert_eq!(banner.title, "Degraded Application Status");
+        assert_eq!(banner.title, "Degraded Service Status");
         assert!(!banner.title.contains("Need Attention"));
 
         let SceneComponent::StatusMatrix(r_mat) = &r_scene.sections[0].components[0] else {
-            panic!("expected Applications StatusMatrix");
+            panic!("expected Services StatusMatrix");
         };
         assert_eq!(r_mat.cells[2].tone, SemanticTone::Info); // unpermitted AbDeploy InMaintenance
         assert!(r_mat.cells[2].detail.is_none());
@@ -1191,7 +1191,7 @@ fn m2_71_dashboard_orthogonal_split_registry_copy_anonymous_gating_and_tones() {
             assert!(!out.contains("Cluster Host Nodes"));
             assert!(!out.contains("Needs Attention"));
             assert!(!out.contains("Item(s) Need Attention"));
-            assert!(out.contains("Degraded Application Status"));
+            assert!(out.contains("Degraded Service Status"));
         }
         assert!(r_html.contains("data-cell-id=\"dash-card:ab-deploy\" data-tone=\"info\""));
         assert!(r_html.contains("data-cell-id=\"dash-card:observability\" data-tone=\"fail\""));
@@ -2065,13 +2065,16 @@ fn observability_hides_repo_selector_in_html_and_wireframe_skins() {
     vm.repos = vec![RepoScore::new(RepoId::new("LMA1980", "mu-registry"))];
     push_vm(&mut st, vm);
 
-    st.select_subview(SubView::Ci(CiSubView::Scorecards));
+    st.select_subview(SubView::Ci(CiSubView::Trainway));
     let (ci_html, ci_wf) = render_both_skins(&st);
     assert!(ci_html.contains("c2-repo-selector"));
     assert!(ci_html.contains("mu-repo-selector"));
     assert!(ci_html.contains("Prev Repo"));
     assert!(ci_html.contains("Prev Submodule"));
     assert!(ci_wf.contains("c2-repo-selector"));
+
+    st.select_subview(SubView::Ci(CiSubView::Scorecards));
+    assert_repo_selector_absent(&st, "CI Scorecards");
 
     for subview in ObservabilitySubView::ALL {
         st.select_subview(SubView::Observability(subview));
@@ -2774,7 +2777,7 @@ fn observability_and_non_repo_subviews_omit_repo_selector() {
     use mu_console_theme::scene::SceneViewport;
     use mu_console_ui::scene::build_console_scene;
 
-    // 1. Authorized operator holding full policies: non-repo sub-views & all 7 Observability sub-views omit repo_selector.
+    // 1. Authorized operator holding full policies: non-repo & unfiltered sub-views omit repo_selector.
     let mut full = active_state("ops", full_area_access_policies());
     let vm = multi_area_fixture_vm(full.auth());
     push_vm(&mut full, vm.clone());
@@ -2782,27 +2785,54 @@ fn observability_and_non_repo_subviews_omit_repo_selector() {
     for obs_sv in ObservabilitySubView::ALL {
         full.select_subview(SubView::Observability(obs_sv));
         assert_repo_selector_absent(&full, &format!("Observability::{obs_sv:?}"));
+        let obs_scene = build_console_scene(&full, SceneViewport::DESKTOP);
+        if obs_sv == ObservabilitySubView::DataStore {
+            assert!(obs_scene.app_selector.is_none());
+        } else {
+            let app_sel = obs_scene.app_selector.as_ref().expect("app_selector");
+            assert_eq!(app_sel.control_id, "c2-app-selector");
+            assert!(app_sel.select_all.is_some());
+        }
     }
     for sv in [
+        SubView::Ci(CiSubView::Scorecards),
+        SubView::Ci(CiSubView::QueueLogs),
         SubView::Ci(CiSubView::WorkerNodes),
         SubView::Ci(CiSubView::SandboxProfiles),
+        SubView::Repository(RepositorySubView::Packages),
+        SubView::Repository(RepositorySubView::CanaryTaints),
         SubView::Repository(RepositorySubView::CasHealth),
+        SubView::AbDeploy(AbDeploySubView::IntegrationGate),
+        SubView::AbDeploy(AbDeploySubView::DeploymentsSlots),
+        SubView::AbDeploy(AbDeploySubView::GateTestLogs),
         SubView::AbDeploy(AbDeploySubView::ActiveLeases),
     ] {
         full.select_subview(sv);
         assert_repo_selector_absent(&full, &format!("Non-repo {sv:?}"));
+        if sv.area() == mu_console_protocol::Area::AbDeploy {
+            let ab_scene = build_console_scene(&full, SceneViewport::DESKTOP);
+            let app_sel = ab_scene.app_selector.as_ref().expect("ab app_selector");
+            assert_eq!(app_sel.control_id, "c2-app-selector");
+            assert!(app_sel.select_all.is_none());
+        }
     }
 
-    // 2. Authorized user on CI::Scorecards WITH ci:repos.public.read sees repo_selector across both skins.
-    full.select_subview(SubView::Ci(CiSubView::Scorecards));
-    let scorecards_scene = build_console_scene(&full, SceneViewport::DESKTOP);
-    assert!(scorecards_scene.repo_selector.is_some());
-    let (sc_html, sc_wf) = render_both_skins(&full);
-    assert!(sc_html.contains("c2-repo-selector"));
-    assert!(sc_html.contains("mu-repo-selector"));
-    assert!(sc_html.contains("Prev Repo"));
-    assert!(sc_html.contains("Prev Submodule"));
-    assert!(sc_wf.contains("c2-repo-selector"));
+    // 2. Authorized user on CI::Trainway and CD WITH ci:repos.public.read sees repo_selector across both skins.
+    for sv in [
+        SubView::Ci(CiSubView::Trainway),
+        SubView::Cd(mu_console_protocol::CdSubView::Runs),
+        SubView::Cd(mu_console_protocol::CdSubView::Pipelines),
+    ] {
+        full.select_subview(sv);
+        let sc_scene = build_console_scene(&full, SceneViewport::DESKTOP);
+        assert!(sc_scene.repo_selector.is_some(), "{sv:?}");
+        let (sc_html, sc_wf) = render_both_skins(&full);
+        assert!(sc_html.contains("c2-repo-selector"), "{sv:?}");
+        assert!(sc_html.contains("mu-repo-selector"), "{sv:?}");
+        assert!(sc_html.contains("Prev Repo"), "{sv:?}");
+        assert!(sc_html.contains("Prev Submodule"), "{sv:?}");
+        assert!(sc_wf.contains("c2-repo-selector"), "{sv:?}");
+    }
 
     // 3. Active operator lacking ci:repos.public.read / ci:repos.private.read omits repo_selector even on repo sub-views.
     let mut no_repos = active_state(
@@ -3119,7 +3149,7 @@ fn area_and_access_aware_filtering_across_all_8_areas() {
         assert!(!out.contains("worker-beta"));
         assert!(out.contains("alpha-api"));
     }
-    assert!(dash_html.contains("Filter applications, nodes, or alerts..."));
+    assert!(dash_html.contains("Filter services, nodes, or alerts..."));
 
     // 2. CI: QueueLogs status filters + log/job text filtering + Scorecards/Trainway/WorkerNodes/SandboxProfiles.
     st.set_filter_query("", 300);
@@ -3196,10 +3226,22 @@ fn area_and_access_aware_filtering_across_all_8_areas() {
     assert!(!ab_logs_html.contains("other gate line"));
 
     st.select_subview(SubView::AbDeploy(AbDeploySubView::ActiveLeases));
+    st.set_filter_query("", 525);
+    let (ab_alpha_lease_html, ab_alpha_lease_wf) = render_both_skins(&st);
+    assert!(ab_alpha_lease_html.contains("lease-alpha") && ab_alpha_lease_wf.contains("120s"));
+    assert!(!ab_alpha_lease_html.contains("lease-beta") && !ab_alpha_lease_wf.contains("60s"));
+
+    let app_cmds = st.activate_target("app-next");
+    assert_eq!(
+        app_cmds,
+        vec![mu_console_protocol::UiCommand::SelectApplication(Some(
+            "beta-worker".into()
+        ))]
+    );
     st.set_filter_query("beta-worker", 530);
-    let (ab_lease_html, _) = render_both_skins(&st);
-    assert!(ab_lease_html.contains("lease-beta"));
-    assert!(!ab_lease_html.contains("lease-alpha"));
+    let (ab_lease_html, ab_lease_wf) = render_both_skins(&st);
+    assert!(ab_lease_html.contains("lease-beta") && ab_lease_wf.contains("60s"));
+    assert!(!ab_lease_html.contains("lease-alpha") && !ab_lease_wf.contains("120s"));
 
     // 5. Registry: Packages (digests + ecosystem), CanaryTaints, CasHealth.
     st.select_subview(SubView::Repository(RepositorySubView::Packages));
@@ -3248,8 +3290,8 @@ fn area_and_access_aware_filtering_across_all_8_areas() {
     assert!(!ss_host_html.contains("alpha-api"));
 
     assert!(st.activate_target("obs-smartscape-filter:all").is_empty());
-    // Cycle service selector to first sorted service ("alpha-api").
-    assert!(st.activate_target("obs-service-next").is_empty());
+    // Cycle application selector to first sorted application ("alpha-api").
+    assert!(st.activate_target("app-next").is_empty());
     assert_eq!(st.obs_service_filter.as_deref(), Some("alpha-api"));
     for obs_sv in [
         ObservabilitySubView::Smartscape,
@@ -3267,11 +3309,12 @@ fn area_and_access_aware_filtering_across_all_8_areas() {
         );
         assert!(
             !obs_html.contains("beta-worker"),
-            "{obs_sv:?} leaked beta-worker under service filter"
+            "{obs_sv:?} leaked beta-worker under application filter"
         );
-        assert!(obs_wf.contains("obs-service-filter"));
+        assert!(obs_html.contains("c2-app-selector"));
+        assert!(obs_wf.contains("c2-app-selector"));
     }
-    assert!(st.activate_target("obs-service-clear").is_empty());
+    assert!(st.activate_target("app-all").is_empty());
     assert_eq!(st.obs_service_filter, None);
     st.select_subview(SubView::Observability(ObservabilitySubView::Ingress));
     st.set_filter_query("/v1/beta", 710);
@@ -3478,4 +3521,152 @@ fn stored_repo_non_url_hint_deep_link_precedence_and_repos_changed_sync() {
         st2.stored_repo_sync(Some("LMA1980/alpha-public")),
         StoredRepoSync::Set("LMA1980/beta-public".into())
     );
+}
+
+#[test]
+fn m2_124_to_128_and_421_service_attribution_app_selector_scorecards_and_redaction_cues() {
+    use mu_console_layout::SafeArea;
+    use mu_console_protocol::{
+        CdSubView, DeploymentGate, GateOutcome, GateTest, LogSeverity, ObservabilitySubView,
+        OtelLogEntry, ProblemCategory, RepoScore, SloProblem, Slot, SubsystemHealthEntry,
+        SubsystemHealthSummary, SubsystemStatus, TestState,
+    };
+    use mu_console_theme::scene::SceneViewport;
+    use mu_console_ui::scene::build_console_scene_for_skin;
+
+    let mut st = active_state("ops", full_area_access_policies());
+    let mut vm = multi_area_fixture_vm(st.auth());
+    vm.subsystem_health = SubsystemHealthSummary {
+        repository: SubsystemHealthEntry {
+            status: SubsystemStatus::Live,
+            summary: "Operational".into(),
+            ..SubsystemHealthEntry::default()
+        },
+        observability: SubsystemHealthEntry {
+            status: SubsystemStatus::Live,
+            summary: "Operational".into(),
+            ..SubsystemHealthEntry::default()
+        },
+        platform: SubsystemHealthEntry {
+            status: SubsystemStatus::Live,
+            summary: "Operational".into(),
+            ..SubsystemHealthEntry::default()
+        },
+        ..SubsystemHealthSummary::default()
+    };
+    vm.observe.problems = vec![SloProblem {
+        problem_id: "PROB-MUREGIST-1".into(),
+        title: "Causal Degradation on mu-registry: Root Cause in mu-registry".into(),
+        category: ProblemCategory::ErrorRateSpike,
+        severity: "error".into(),
+        impacted_entity: "mu-registry".into(),
+        root_cause_service: "mu-registry".into(),
+        active: true,
+        ..SloProblem::default()
+    }];
+    vm.repos = (0..10_usize)
+        .map(|i| {
+            let mut r = RepoScore::new(RepoId::new("LMA1980", &format!("svc-{i:02}")));
+            r.score = 90;
+            r
+        })
+        .collect();
+    vm.ab_deployments = vec![
+        DeploymentGate {
+            deployment_id: "dep-alpha-01".into(),
+            repo: RepoId::new("LMA1980", "svc-00"),
+            service: "alpha-api".into(),
+            artifact_digest: "sha256:alpha".into(),
+            target_node: "node-a".into(),
+            staged_slot: Slot::B,
+            restore_slot: Slot::A,
+            lease_expires_epoch_ms: 999_000,
+            outcome: GateOutcome::Pending,
+            rollback_reason: None,
+            tainted: false,
+            tests: vec![GateTest {
+                name: "it_alpha".into(),
+                critical: true,
+                state: TestState::Passed,
+                duration_ms: 50,
+                crate_name: None,
+                log_excerpt: Some(".../alpha ok".into()),
+            }],
+        },
+        DeploymentGate {
+            deployment_id: "dep-beta-02".into(),
+            repo: RepoId::new("LMA1980", "svc-01"),
+            service: "beta-worker".into(),
+            artifact_digest: "sha256:beta".into(),
+            target_node: "node-a".into(),
+            staged_slot: Slot::B,
+            restore_slot: Slot::A,
+            lease_expires_epoch_ms: 999_000,
+            outcome: GateOutcome::Promoted,
+            rollback_reason: None,
+            tainted: false,
+            tests: vec![GateTest {
+                name: "it_beta".into(),
+                critical: true,
+                state: TestState::Passed,
+                duration_ms: 40,
+                crate_name: None,
+                log_excerpt: Some(".../beta ok".into()),
+            }],
+        },
+    ];
+    vm.observe.logs = vec![OtelLogEntry {
+        timestamp_ms: 100,
+        severity: LogSeverity::Info,
+        service: "mu-registry".into(),
+        trace_id: "tr-1".into(),
+        span_id: None,
+        message: ".../crates/new 200".into(),
+    }];
+    push_vm(&mut st, vm);
+
+    // 1. Dashboard: mu-registry problem degrades Registry card only, leaving Observability & Platform Live.
+    st.select_subview(SubView::Dashboard(DashboardSubView::Overview));
+    let (dash_html, dash_wf) = render_both_skins(&st);
+    for out in [&dash_html, &dash_wf] {
+        assert!(out.contains("Services"));
+        assert!(out.contains("Service Status"));
+        assert!(out.contains("Causal Degradation on mu-registry: Root Cause in mu-registry"));
+    }
+    assert!(dash_html.contains("data-cell-id=\"dash-card:registry\" data-tone=\"fail\""));
+    assert!(dash_html.contains("data-cell-id=\"dash-card:observability\" data-tone=\"pass\""));
+    assert!(dash_html.contains("data-cell-id=\"dash-card:platform\" data-tone=\"pass\""));
+
+    // 2. Multi-viewport Wireframe CI Scorecards pagination + alphabetical drilldown.
+    st.select_subview(SubView::Ci(CiSubView::Scorecards));
+    for &(w, h) in &[
+        (375.0_f64, 667.0_f64),
+        (480.0, 800.0),
+        (1024.0, 768.0),
+        (1920.0, 1080.0),
+    ] {
+        let vp = Viewport::new(w, h);
+        st.set_viewport(vp, SafeArea::ZERO);
+        let wf = render_console_with_skin(ConsoleSkin::Wireframe, &st, vp);
+        assert!(roxmltree::Document::parse(&wf).is_ok(), "{w}x{h} valid SVG");
+        let sc =
+            build_console_scene_for_skin(ConsoleSkin::Wireframe, &st, SceneViewport::new(w, h));
+        assert!(sc.repo_selector.is_none());
+    }
+
+    // 3. Redacted-mode cue across CI, CD, A|B Deploy, and Observability log views.
+    for sv in [
+        SubView::Ci(CiSubView::QueueLogs),
+        SubView::Cd(CdSubView::Runs),
+        SubView::AbDeploy(AbDeploySubView::GateTestLogs),
+        SubView::Observability(ObservabilitySubView::Logs),
+    ] {
+        st.select_subview(sv);
+        let (h, w) = render_both_skins(&st);
+        assert!(h.contains("Redacted"), "{sv:?} html missing Redacted cue");
+        assert!(
+            w.contains("Redacted"),
+            "{sv:?} wireframe missing Redacted cue"
+        );
+    }
 }
