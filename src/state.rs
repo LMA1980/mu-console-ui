@@ -132,6 +132,8 @@ impl Default for PlatformFormState {
 
 /// Number of log entries displayed per sub-page in [`ConsoleSkin::Wireframe`].
 pub const WF_OBS_LOGS_PAGE_SIZE: usize = 32;
+/// Canonical page size requested from `mu-console-data` / `mu-observable-hub` in [`ConsoleSkin::Html`].
+pub const OBS_LOG_HTML_PAGE_SIZE: u32 = 500;
 
 const fn subview_uses_server_filter(subview: SubView) -> bool {
     matches!(
@@ -146,14 +148,17 @@ fn canonical_service_group(compact: &str) -> Option<&'static str> {
         "muregist" | "muregistry" | "muregistdaemon" | "muregistrydaemon" => Some("mu-registry"),
         "muobserve" | "muobservecollector" | "muobservehub" | "muobservable"
         | "muobservablehub" | "muobservablecli" | "muobservablemcp" => Some("mu-observable"),
+        "muobservablesentinel" | "muobservesentinel" | "musentinel" => {
+            Some("mu-observable-sentinel")
+        }
         "actionrunnercontroller" | "mucicontroller" => Some("mu-ci-controller"),
         "actionrunnerrs" | "actionrunnerworker" | "muciworker" | "actionrunner" => {
             Some("mu-ci-worker")
         }
-        "actionrunnerweb" | "muconsole" => Some("mu-console"),
+        "actionrunnerweb" | "muconsole" | "muciweb" => Some("mu-console"),
         "mucondecontroller" | "mucdcontroller" => Some("mu-cd-controller"),
         "mucondeagent" | "mucdagent" => Some("mu-cd-agent"),
-        "muisolation" => Some("mu-isolation"),
+        "muisolation" | "muciisolation" => Some("mu-isolation"),
         _ => None,
     }
 }
@@ -1512,6 +1517,16 @@ impl ConsoleState {
                 names.insert(r.service_name.trim().to_owned());
             }
         }
+        for svc in &view.observe.known_services {
+            if !svc.trim().is_empty() {
+                names.insert(svc.trim().to_owned());
+            }
+        }
+        if let Some(cur) = self.obs_service_filter.as_deref() {
+            if !cur.trim().is_empty() {
+                names.insert(cur.trim().to_owned());
+            }
+        }
         names.into_iter().collect()
     }
 
@@ -1693,17 +1708,25 @@ impl ConsoleState {
     pub(crate) fn obs_log_matches_filters(
         &self,
         entry: &OtelLogEntry,
+        window: &ObsLogWindowMeta,
         apply_client_query: bool,
     ) -> bool {
-        if self
-            .log_severity_filter
-            .is_some_and(|sev| entry.severity != sev)
+        let apply_client_sev = self.log_severity_filter.is_some()
+            && !(window.search_active && window.active_severity == self.log_severity_filter);
+        if apply_client_sev
+            && self
+                .log_severity_filter
+                .is_some_and(|sev| entry.severity != sev)
         {
             return false;
         }
-        if let Some(svc) = self.obs_service_filter.as_deref() {
-            if !service_filter_matches(svc, &entry.service) {
-                return false;
+        let apply_client_svc = self.obs_service_filter.is_some()
+            && !(window.search_active && window.active_service == self.obs_service_filter);
+        if apply_client_svc {
+            if let Some(svc) = self.obs_service_filter.as_deref() {
+                if !service_filter_matches(svc, &entry.service) {
+                    return false;
+                }
             }
         }
         if !apply_client_query {
@@ -1730,8 +1753,26 @@ impl ConsoleState {
         v.observe
             .logs
             .iter()
-            .filter(|l| self.obs_log_matches_filters(l, apply_client_query))
+            .filter(|l| self.obs_log_matches_filters(l, &v.observe.log_window, apply_client_query))
             .count()
+    }
+
+    fn emit_obs_filter_command(&mut self) -> Vec<UiCommand> {
+        self.subview_page = 0;
+        self.prev_obs_window_start = None;
+        if matches!(
+            self.route.subview,
+            SubView::Observability(ObservabilitySubView::Logs)
+        ) {
+            self.reset_obs_log_scroll.set(true);
+            self.awaiting_obs_search_reply = self.obs_service_filter.is_some()
+                || self.log_severity_filter.is_some()
+                || !self.filter_query.trim().is_empty();
+        }
+        vec![UiCommand::SetObsFilter {
+            service: self.obs_service_filter.clone(),
+            severity: self.log_severity_filter,
+        }]
     }
 
     /// Switch to an area only if active session holds minimal access (`disabled` rule).
@@ -2100,8 +2141,7 @@ impl ConsoleState {
                     "error" => Some(LogSeverity::Error),
                     _ => None,
                 };
-                self.subview_page = 0;
-                Vec::new()
+                self.emit_obs_filter_command()
             }
             "data-action" | "data-control-id" => self.handle_control_id(attr_val, now_ms),
             _ => Vec::new(),
@@ -2556,7 +2596,7 @@ impl ConsoleState {
                 }),
                 Area::Observability => {
                     self.rotate_obs_service(-1);
-                    Vec::new()
+                    self.emit_obs_filter_command()
                 }
                 _ => Vec::new(),
             },
@@ -2566,29 +2606,29 @@ impl ConsoleState {
                 }),
                 Area::Observability => {
                     self.rotate_obs_service(1);
-                    Vec::new()
+                    self.emit_obs_filter_command()
                 }
                 _ => Vec::new(),
             },
             "app-all" => {
                 if self.route.area == Area::Observability {
                     self.obs_service_filter = None;
-                    self.subview_page = 0;
+                    self.emit_obs_filter_command()
+                } else {
+                    Vec::new()
                 }
-                Vec::new()
             }
             "obs-service-prev" => {
                 self.rotate_obs_service(-1);
-                Vec::new()
+                self.emit_obs_filter_command()
             }
             "obs-service-next" => {
                 self.rotate_obs_service(1);
-                Vec::new()
+                self.emit_obs_filter_command()
             }
             "obs-service-clear" => {
                 self.obs_service_filter = None;
-                self.subview_page = 0;
-                Vec::new()
+                self.emit_obs_filter_command()
             }
             "platform-maint-apply" => self.open_platform_risk_confirm(
                 RiskConfirmAction::SetSubsystemMaintenance {
@@ -3564,13 +3604,37 @@ mod tests {
         assert!(st.activate_target("obs-smartscape-filter:all").is_empty());
         assert_eq!(st.obs_smartscape_filter, 0);
 
-        assert!(st.activate_target("app-next").is_empty());
+        assert_eq!(
+            st.activate_target("app-next"),
+            vec![UiCommand::SetObsFilter {
+                service: Some("alpha-svc".into()),
+                severity: None,
+            }]
+        );
         assert_eq!(st.obs_service_filter.as_deref(), Some("alpha-svc"));
-        assert!(st.activate_target("app-prev").is_empty());
+        assert_eq!(
+            st.activate_target("app-prev"),
+            vec![UiCommand::SetObsFilter {
+                service: None,
+                severity: None,
+            }]
+        );
         assert_eq!(st.obs_service_filter, None);
-        assert!(st.activate_target("app-prev").is_empty());
+        assert_eq!(
+            st.activate_target("app-prev"),
+            vec![UiCommand::SetObsFilter {
+                service: Some("beta-svc".into()),
+                severity: None,
+            }]
+        );
         assert_eq!(st.obs_service_filter.as_deref(), Some("beta-svc"));
-        assert!(st.activate_target("app-all").is_empty());
+        assert_eq!(
+            st.activate_target("app-all"),
+            vec![UiCommand::SetObsFilter {
+                service: None,
+                severity: None,
+            }]
+        );
         assert_eq!(st.obs_service_filter, None);
 
         let _ = ObservabilitySubView::ALL;
