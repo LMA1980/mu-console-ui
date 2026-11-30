@@ -2538,11 +2538,33 @@ fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut Console
             topo.and_then(|t| t.branches.iter().find(|b| b.ref_name == job.ref_name))
         {
             let badge = build_pr_badge(branch.pr_state, branch.pr_number, branch.push_count);
+            let merge_value = if badge.merged_into_main {
+                "merged into main"
+            } else if badge.open_toward_main {
+                "awaiting PR merge"
+            } else {
+                "not open"
+            };
+            let merge_tone = if badge.merged_into_main {
+                SemanticTone::Pass
+            } else if badge.open_toward_main {
+                SemanticTone::Info
+            } else {
+                SemanticTone::Neutral
+            };
             inspector_attrs.push(KeyValueEntry {
                 key: "PR / Lifecycle".into(),
                 value: badge.label,
                 detail: None,
                 tone: badge.tone,
+                mono: false,
+                action: None,
+            });
+            inspector_attrs.push(KeyValueEntry {
+                key: "Merge Step".into(),
+                value: merge_value.into(),
+                detail: Some("outside mu-ci-worker".into()),
+                tone: merge_tone,
                 mono: false,
                 action: None,
             });
@@ -2591,7 +2613,7 @@ fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut Console
         SceneSection::new("sec-ci-trainway", "CI Pipeline Trainway")
             .with_component(SceneComponent::TrainwayGraph(TrainwayGraph {
                 id: "tw-ci-main".into(),
-                title: "3D Matrix (Step x Worker Node x Branch)".into(),
+                title: "3D Matrix (mu-ci-worker Steps x Node x Branch + Merge)".into(),
                 stations,
                 nodes,
                 tracks,

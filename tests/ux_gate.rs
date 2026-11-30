@@ -467,8 +467,17 @@ fn u5_trainway_lanes_failure_risk_confirm_restart_and_one_click_resume() {
     let html_sub = render_console(&st_sub, Viewport::new(1512.0, 860.0), SafeArea::ZERO);
     assert!(html_sub.contains("CI Pipeline Trainway"));
     assert!(html_sub.contains("X: Step | Y: Node | Z: Branch"));
+    assert!(html_sub.contains(r#"data-context="mu-ci-worker""#));
+    assert!(html_sub.contains(r#"data-step="merge""#));
+    assert!(html_sub.contains("MERGE"));
     assert!(html_sub.contains("PR #44 OPEN"));
     assert!(html_sub.contains("Upstream push cadence"));
+    let svg_live = render_console_with_skin(
+        ConsoleSkin::Wireframe,
+        &st_sub,
+        Viewport::new(1512.0, 860.0),
+    );
+    assert_svg_zero_overflow(&svg_live, 1512.0, 860.0, "trainway live external merge");
     // Live Branches default omits feat/prev-merged until c5-scope:all is toggled.
     assert!(!html_sub.contains("feat/prev-merged"));
     assert!(st_sub.activate_target("c5-scope:all").is_empty());
@@ -476,6 +485,14 @@ fn u5_trainway_lanes_failure_risk_confirm_restart_and_one_click_resume() {
     assert!(html_with_merged.contains("feat/prev-merged"));
     assert!(html_with_merged.contains("PR #41 MERGED"));
     assert!(html_with_merged.contains(r#"data-connector="merge""#));
+    assert!(html_with_merged.contains(r#"data-context="mu-ci-worker""#));
+    assert!(html_with_merged.contains(r#"data-step="merge""#));
+    let svg_merged = render_console_with_skin(
+        ConsoleSkin::Wireframe,
+        &st_sub,
+        Viewport::new(1512.0, 860.0),
+    );
+    assert_svg_zero_overflow(&svg_merged, 1512.0, 860.0, "trainway merged external merge");
     assert_eq!(
         st_sub.activate_target("c5-track-feat/a"),
         vec![UiCommand::SelectJob { job_id: 1_234 }]
