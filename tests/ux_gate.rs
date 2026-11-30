@@ -469,6 +469,8 @@ fn u5_trainway_lanes_failure_risk_confirm_restart_and_one_click_resume() {
     assert!(html_sub.contains("X: Step | Y: Node | Z: Branch"));
     assert!(html_sub.contains(r#"data-context="mu-ci-worker""#));
     assert!(html_sub.contains(r#"data-step="merge""#));
+    assert!(html_sub.contains(r#"data-branch-label=""#));
+    assert!(html_sub.contains(r#"data-connector="label-leader""#));
     assert!(html_sub.contains("MERGE"));
     assert!(html_sub.contains("PR #44 OPEN"));
     assert!(html_sub.contains("Upstream push cadence"));
@@ -519,6 +521,94 @@ fn u5_trainway_lanes_failure_risk_confirm_restart_and_one_click_resume() {
     let confirmed = st_fail.confirm_risk_dialog();
     assert!(confirmed.contains(&UiCommand::RestartJob { job_id: 1_233 }));
     assert!(confirmed.contains(&UiCommand::CloseDialog));
+}
+
+#[test]
+fn u5_dense_15_branches_trainway_matrix_labels_never_overlap_or_clip() {
+    let mut st = state_for_scenario(
+        Scenario::Submodules,
+        SubView::Ci(CiSubView::Trainway),
+        CrtFont::Hurmit,
+    );
+    let mut branch_deltas = Vec::new();
+    for i in 0..14 {
+        branch_deltas.push(Delta::BranchUpsert(Branch {
+            ref_name: format!("feat/subsystem-compact-label-long-branch-{i}"),
+            base_ref: "main".into(),
+            fork_stage: 1,
+            pr_state: PrState::Open,
+            pr_number: Some(80 + i),
+            last_job: None,
+            phase: SidingPhase::Active,
+            live: true,
+            push_count: 2,
+            updated_at_ms: 1_000,
+        }));
+    }
+    let patch_bytes = Engine::encode_event(&DataEvent::Patch(branch_deltas)).expect("encode");
+    st.on_worker_frame(&patch_bytes);
+
+    let html = render_console(&st, Viewport::new(1512.0, 860.0), SafeArea::ZERO);
+    let svg_start = html
+        .find(r#"<svg class="mu-trainway-svg""#)
+        .expect("trainway svg");
+    let svg_end = html[svg_start..].find("</svg>").expect("svg end") + svg_start + 6;
+    let doc = roxmltree::Document::parse(&html[svg_start..svg_end]).expect("valid trainway SVG");
+    let vb: Vec<f64> = doc
+        .root_element()
+        .attribute("viewBox")
+        .expect("viewBox")
+        .split_whitespace()
+        .filter_map(|s| s.parse::<f64>().ok())
+        .collect();
+    assert_eq!(vb.len(), 4);
+    let svg_w = vb[2];
+    let svg_h = vb[3];
+    assert!(svg_w >= 1040.0, "expected svg_w >= 1040.0, got {svg_w}");
+
+    let mut label_ys = Vec::new();
+    let mut leader_count = 0usize;
+    for node in doc.descendants() {
+        if node.has_tag_name("path") && node.attribute("data-connector") == Some("label-leader") {
+            leader_count += 1;
+        }
+        if node.has_tag_name("text") && node.attribute("data-branch-label").is_some() {
+            let lx: f64 = node.attribute("x").unwrap().parse().unwrap();
+            let ly: f64 = node.attribute("y").unwrap().parse().unwrap();
+            let font_size: f64 = node.attribute("font-size").unwrap().parse().unwrap();
+            let text = node.text().unwrap_or("");
+            let est_right = lx + (text.chars().count() as f64) * (font_size * 0.62);
+            assert!(
+                est_right <= svg_w - 8.0 + 0.01,
+                "branch label clipped right edge: {text:?} est_right={est_right} svg_w={svg_w}"
+            );
+            assert!(
+                ly >= 18.0 && ly <= svg_h - 15.0,
+                "branch label y={ly} outside vertical viewBox [18, {}]",
+                svg_h - 15.0
+            );
+            label_ys.push(ly);
+        }
+    }
+    assert!(
+        label_ys.len() >= 15,
+        "expected >= 15 branch labels, got {}",
+        label_ys.len()
+    );
+    assert_eq!(leader_count, label_ys.len());
+    for i in 0..label_ys.len() {
+        for j in (i + 1)..label_ys.len() {
+            assert!(
+                (label_ys[i] - label_ys[j]).abs() >= 10.4,
+                "overlapping branch labels at y={} and y={}",
+                label_ys[i],
+                label_ys[j]
+            );
+        }
+    }
+
+    let svg = render_console_with_skin(ConsoleSkin::Wireframe, &st, Viewport::new(1512.0, 860.0));
+    assert_svg_zero_overflow(&svg, 1512.0, 860.0, "dense 15-branch trainway");
 }
 
 #[test]
