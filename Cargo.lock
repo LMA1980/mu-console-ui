@@ -117,7 +117,7 @@ dependencies = [
 [[package]]
 name = "mu-console-theme"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-theme.git?branch=main#ac83934d0b682df4dc230f4c4810397a67e45f74"
+source = "git+https://github.com/LMA1980/mu-console-theme.git?branch=main#86ad97b020fe615633a8f525d3e812700a5ce214"
 
 [[package]]
 name = "mu-console-ui"

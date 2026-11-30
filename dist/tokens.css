@@ -55,6 +55,7 @@ input,select,textarea,.mu-input{font-family:var(--font-crt);font-size:16px;color
 .mu-track-meta,.mu-track-steps{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .mu-track-meta .mu-btn{margin-left:auto}
 .mu-z-badge,.mu-pr-badge,.mu-checkpoint{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border:1px solid var(--border-wireframe);border-radius:4px;font-size:12px;background:var(--bg-screen)}
+.mu-checkpoint-merge{border-style:dashed}
 .mu-z-badge{font-weight:700}
 .mu-pr-badge[data-tone="pass"],.mu-checkpoint[data-tone="pass"]{border-color:var(--status-pass);color:var(--status-pass)}
 .mu-pr-badge[data-tone="warn"],.mu-checkpoint[data-tone="warn"]{border-color:var(--status-warn);color:var(--status-warn)}
