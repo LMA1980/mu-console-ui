@@ -1982,7 +1982,7 @@ fn build_ci_sections(
         CiSubView::QueueLogs => unreachable!(),
         CiSubView::Scorecards => build_ci_scorecards(skin, state, viewport, scene),
         CiSubView::Trainway => build_ci_trainway(state, auth, scene),
-        CiSubView::WorkerNodes => build_ci_worker_nodes(state, scene),
+        CiSubView::WorkerNodes => build_ci_worker_nodes(state, auth, scene),
         CiSubView::SandboxProfiles => build_ci_sandboxes(state, scene),
     }
 }
@@ -2309,7 +2309,7 @@ fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut Console
 
     let live_count = topo.map_or(0, |t| t.branches.iter().filter(|b| b.live).count()) + 1;
     let merged_count = topo.map_or(0, |t| t.branches.iter().filter(|b| !b.live).count());
-    let scope_controls = vec![
+    let mut scope_controls = vec![
         ActionControl::new(
             "c5-scope:live",
             format!("Live Branches ({live_count})"),
@@ -2323,6 +2323,13 @@ fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut Console
         )
         .with_pressed(state.trainway_include_merged),
     ];
+    if !auth.has_unredacted_read(POLICY_CI_UNREDACTED_READ) {
+        scope_controls.push(redacted_mode_control(
+            auth,
+            "ci-trainway-redacted",
+            POLICY_CI_UNREDACTED_READ,
+        ));
+    }
 
     let mut tracks: Vec<TrainwayTrack> = Vec::new();
     if let Some(t) = topo {
@@ -2638,7 +2645,7 @@ fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut Console
     );
 }
 
-fn build_ci_worker_nodes(state: &ConsoleState, scene: &mut ConsoleScene) {
+fn build_ci_worker_nodes(state: &ConsoleState, auth: &AuthState, scene: &mut ConsoleScene) {
     let rows: Vec<TableRow> = state
         .client
         .view()
@@ -2696,43 +2703,57 @@ fn build_ci_worker_nodes(state: &ConsoleState, scene: &mut ConsoleScene) {
                 .collect()
         })
         .unwrap_or_default();
-    scene.sections.push(
-        SceneSection::new("sec-ci-nodes", "ActionRunner Worker Nodes").with_component(
-            SceneComponent::TableGrid(TableGrid {
-                id: "tbl-ci-nodes".into(),
-                title: "Registered Fabric Nodes (max_slots = 1)".into(),
-                columns: vec![
-                    TableColumn {
-                        key: "id".into(),
-                        label: "Node".into(),
-                        numeric: false,
-                    },
-                    TableColumn {
-                        key: "arch".into(),
-                        label: "Arch".into(),
-                        numeric: false,
-                    },
-                    TableColumn {
-                        key: "slots".into(),
-                        label: "Slots".into(),
-                        numeric: true,
-                    },
-                    TableColumn {
-                        key: "cpu".into(),
-                        label: "CPU".into(),
-                        numeric: true,
-                    },
-                ],
-                rows,
-                empty_message: Some(if state.filter_query.trim().is_empty() {
-                    "No worker nodes reported".into()
-                } else {
-                    copy::NO_FILTER_MATCHES.into()
-                }),
-                pagination: None,
-            }),
-        ),
-    );
+    let mut sec = SceneSection::new("sec-ci-nodes", "ActionRunner Worker Nodes");
+    if !auth.has_unredacted_read(POLICY_CI_UNREDACTED_READ) {
+        sec = sec.with_component(SceneComponent::PlatformPanel(PlatformPanel {
+            id: "ci-nodes-redacted-panel".into(),
+            title: "Redacted Node Names".into(),
+            summary: Some(format!(
+                "Worker hostnames are masked without {POLICY_CI_UNREDACTED_READ} or {POLICY_SYSTEM_UNREDACTED_READ}."
+            )),
+            tone: SemanticTone::Warn,
+            attributes: Vec::new(),
+            controls: vec![redacted_mode_control(
+                auth,
+                "ci-nodes-redacted",
+                POLICY_CI_UNREDACTED_READ,
+            )],
+        }));
+    }
+    sec = sec.with_component(SceneComponent::TableGrid(TableGrid {
+        id: "tbl-ci-nodes".into(),
+        title: "Registered Fabric Nodes (max_slots = 1)".into(),
+        columns: vec![
+            TableColumn {
+                key: "id".into(),
+                label: "Node".into(),
+                numeric: false,
+            },
+            TableColumn {
+                key: "arch".into(),
+                label: "Arch".into(),
+                numeric: false,
+            },
+            TableColumn {
+                key: "slots".into(),
+                label: "Slots".into(),
+                numeric: true,
+            },
+            TableColumn {
+                key: "cpu".into(),
+                label: "CPU".into(),
+                numeric: true,
+            },
+        ],
+        rows,
+        empty_message: Some(if state.filter_query.trim().is_empty() {
+            "No worker nodes reported".into()
+        } else {
+            copy::NO_FILTER_MATCHES.into()
+        }),
+        pagination: None,
+    }));
+    scene.sections.push(sec);
 }
 
 fn build_ci_sandboxes(state: &ConsoleState, scene: &mut ConsoleScene) {
@@ -2956,20 +2977,32 @@ fn build_ci_stage_checklist(
     }
 }
 
-fn redacted_mode_control(control_id: &str, required_policy: &str) -> ActionControl {
-    ActionControl::new(control_id, "Redacted", control_id)
+fn redacted_mode_control(
+    auth: &AuthState,
+    control_id: &str,
+    required_policy: &str,
+) -> ActionControl {
+    let can_elevate = auth.status == AuthStatus::Active && auth.passkey_count > 0;
+    let action = if can_elevate {
+        "open-session-roles"
+    } else {
+        control_id
+    };
+    let description = if can_elevate {
+        format!(
+            "Redacted mode — paths and hosts masked without {required_policy} or {POLICY_SYSTEM_UNREDACTED_READ}; click to open Session Roles and elevate"
+        )
+    } else {
+        format!(
+            "Redacted mode — paths and hosts masked (requires {required_policy} or {POLICY_SYSTEM_UNREDACTED_READ})"
+        )
+    };
+    ActionControl::new(control_id, "Redacted", action)
         .with_tone(SemanticTone::Warn)
         .with_attr("data-redacted-mode", "true")
-        .with_aria_label(format!(
-            "Redacted mode: paths and hosts masked without {required_policy} or {POLICY_SYSTEM_UNREDACTED_READ}"
-        ))
-        .with_attr(
-            "title",
-            format!(
-                "Redacted mode — paths and hosts masked (requires {required_policy} or {POLICY_SYSTEM_UNREDACTED_READ})"
-            ),
-        )
-        .disabled(true)
+        .with_aria_label(description.clone())
+        .with_attr("title", description)
+        .disabled(!can_elevate)
 }
 
 fn build_ci_log_component(
@@ -3017,6 +3050,7 @@ fn build_ci_log_component(
         .with_pressed(state.follow_log)];
         if !auth.has_unredacted_read(POLICY_CI_UNREDACTED_READ) {
             controls.push(redacted_mode_control(
+                auth,
                 "ci-logs-redacted",
                 POLICY_CI_UNREDACTED_READ,
             ));
@@ -3326,6 +3360,7 @@ fn build_cd_runs_panel(state: &ConsoleState, auth: &AuthState) -> PlatformPanel 
     ];
     if redacted {
         controls.push(redacted_mode_control(
+            auth,
             "cd-logs-redacted",
             POLICY_CD_UNREDACTED_READ,
         ));
@@ -3633,6 +3668,7 @@ fn build_ab_gate_logs_section(state: &ConsoleState, auth: &AuthState) -> SceneSe
         Vec::new()
     } else {
         vec![redacted_mode_control(
+            auth,
             "ab-logs-redacted",
             POLICY_AB_UNREDACTED_READ,
         )]
@@ -4428,6 +4464,7 @@ fn build_obs_logs_viewer(state: &ConsoleState, auth: &AuthState, skin: ConsoleSk
     }
     if !auth.has_unredacted_read(POLICY_OBS_UNREDACTED_READ) {
         controls.push(redacted_mode_control(
+            auth,
             "obs-logs-redacted",
             POLICY_OBS_UNREDACTED_READ,
         ));
@@ -7438,18 +7475,20 @@ mod tests {
         let base_policies = vec![
             "system:dashboard.read".into(),
             "ci:queue.read".into(),
+            "ci:repos.public.read".into(),
             "ci:jobs.read".into(),
             "ci:jobs.logs.read".into(),
+            "ci:nodes.read".into(),
             "cd:runs.read".into(),
             "ab:slots.read".into(),
             "ab:gate.logs.read".into(),
             "obs:logs.read".into(),
         ];
-        let mk_vm = |policies: Vec<String>| ViewModel {
+        let mk_vm = |policies: Vec<String>, passkey_count: u32| ViewModel {
             auth: AuthState {
                 status: AuthStatus::Active,
                 github_login: Some("ops".into()),
-                passkey_count: 1,
+                passkey_count,
                 active_policies: policies,
                 ..AuthState::default()
             },
@@ -7504,9 +7543,34 @@ mod tests {
             ..ViewModel::default()
         };
 
-        let mut st = test_state_with_vm("#/ci/logs", mk_vm(base_policies.clone()));
+        let find_redacted_ctrl = |sc: &ConsoleScene, id: &str| -> Option<ActionControl> {
+            sc.sections.iter().find_map(|sec| {
+                sec.components.iter().find_map(|c| match c {
+                    SceneComponent::LogViewer(lv) => lv
+                        .controls
+                        .iter()
+                        .find(|ctrl| ctrl.control_id == id)
+                        .cloned(),
+                    SceneComponent::PlatformPanel(pp) => pp
+                        .controls
+                        .iter()
+                        .find(|ctrl| ctrl.control_id == id)
+                        .cloned(),
+                    SceneComponent::TrainwayGraph(tw) => tw
+                        .scope_controls
+                        .iter()
+                        .find(|ctrl| ctrl.control_id == id)
+                        .cloned(),
+                    _ => None,
+                })
+            })
+        };
+
+        let mut st = test_state_with_vm("#/ci/logs", mk_vm(base_policies.clone(), 1));
         for (sv, expected_id) in [
             (SubView::Ci(CiSubView::QueueLogs), "ci-logs-redacted"),
+            (SubView::Ci(CiSubView::Trainway), "ci-trainway-redacted"),
+            (SubView::Ci(CiSubView::WorkerNodes), "ci-nodes-redacted"),
             (SubView::Cd(CdSubView::Runs), "cd-logs-redacted"),
             (
                 SubView::AbDeploy(AbDeploySubView::GateTestLogs),
@@ -7520,27 +7584,65 @@ mod tests {
             let _ = st.select_subview(sv);
             for skin in [ConsoleSkin::Html, ConsoleSkin::Wireframe] {
                 let sc = build_console_scene_for_skin(skin, &st, SceneViewport::DESKTOP);
-                let has_cue =
-                    sc.sections.iter().any(|sec| {
-                        sec.components.iter().any(|c| match c {
-                            SceneComponent::LogViewer(lv) => lv.controls.iter().any(|ctrl| {
-                                ctrl.control_id == expected_id && ctrl.label == "Redacted"
-                            }),
-                            SceneComponent::PlatformPanel(pp) => pp.controls.iter().any(|ctrl| {
-                                ctrl.control_id == expected_id && ctrl.label == "Redacted"
-                            }),
-                            _ => false,
-                        })
-                    });
-                assert!(has_cue, "{sv:?} ({skin:?}) missing {expected_id}");
+                let ctrl = find_redacted_ctrl(&sc, expected_id)
+                    .unwrap_or_else(|| panic!("{sv:?} ({skin:?}) missing {expected_id}"));
+                assert_eq!(ctrl.label, "Redacted");
+                assert_eq!(ctrl.action, "open-session-roles");
+                assert!(
+                    !ctrl.disabled,
+                    "{expected_id} must be clickable when passkey-enrolled"
+                );
             }
         }
 
-        let mut unredacted_policies = base_policies;
-        unredacted_policies.push(POLICY_SYSTEM_UNREDACTED_READ.into());
-        st.on_worker_frame(&encode(&DataEvent::Snapshot(mk_vm(unredacted_policies))).expect("vm"));
+        // Clicking ci-trainway-redacted opens SessionRoles when passkey-enrolled.
+        let _ = st.select_subview(SubView::Ci(CiSubView::Trainway));
+        assert!(st.active_dialog().is_none());
+        let _ = st.activate_target("ci-trainway-redacted");
+        assert!(matches!(
+            st.active_dialog(),
+            Some(mu_console_protocol::DialogModel::SessionRoles(_))
+        ));
+        let _ = st.dismiss_dialog();
+
+        // Without enrolled passkey (passkey_count == 0), redacted cue stays disabled.
+        let mut st_no_pk = test_state_with_vm("#/ci/trainway", mk_vm(base_policies.clone(), 0));
+        let _ = st_no_pk.select_subview(SubView::Ci(CiSubView::Trainway));
+        let sc_no_pk = build_console_scene(&st_no_pk, SceneViewport::DESKTOP);
+        let ctrl_no_pk = find_redacted_ctrl(&sc_no_pk, "ci-trainway-redacted")
+            .expect("ci-trainway-redacted present when passkey_count == 0");
+        assert!(ctrl_no_pk.disabled);
+        assert_eq!(ctrl_no_pk.action, "ci-trainway-redacted");
+
+        // Granting ci:unredacted.read clears Trainway, WorkerNodes, and CI Logs cues.
+        let mut ci_unredacted_policies = base_policies.clone();
+        ci_unredacted_policies.push(POLICY_CI_UNREDACTED_READ.into());
+        st.on_worker_frame(
+            &encode(&DataEvent::Snapshot(mk_vm(ci_unredacted_policies, 1))).expect("vm_ci"),
+        );
         for (sv, expected_id) in [
             (SubView::Ci(CiSubView::QueueLogs), "ci-logs-redacted"),
+            (SubView::Ci(CiSubView::Trainway), "ci-trainway-redacted"),
+            (SubView::Ci(CiSubView::WorkerNodes), "ci-nodes-redacted"),
+        ] {
+            let _ = st.select_subview(sv);
+            let sc = build_console_scene(&st, SceneViewport::DESKTOP);
+            assert!(
+                find_redacted_ctrl(&sc, expected_id).is_none(),
+                "{sv:?} must clear {expected_id} when ci:unredacted.read held"
+            );
+        }
+
+        // Granting system:unredacted.read clears all redacted cues across every area.
+        let mut unredacted_policies = base_policies;
+        unredacted_policies.push(POLICY_SYSTEM_UNREDACTED_READ.into());
+        st.on_worker_frame(
+            &encode(&DataEvent::Snapshot(mk_vm(unredacted_policies, 1))).expect("vm"),
+        );
+        for (sv, expected_id) in [
+            (SubView::Ci(CiSubView::QueueLogs), "ci-logs-redacted"),
+            (SubView::Ci(CiSubView::Trainway), "ci-trainway-redacted"),
+            (SubView::Ci(CiSubView::WorkerNodes), "ci-nodes-redacted"),
             (SubView::Cd(CdSubView::Runs), "cd-logs-redacted"),
             (
                 SubView::AbDeploy(AbDeploySubView::GateTestLogs),
@@ -7553,21 +7655,8 @@ mod tests {
         ] {
             let _ = st.select_subview(sv);
             let sc = build_console_scene(&st, SceneViewport::DESKTOP);
-            let has_cue = sc.sections.iter().any(|sec| {
-                sec.components.iter().any(|c| match c {
-                    SceneComponent::LogViewer(lv) => lv
-                        .controls
-                        .iter()
-                        .any(|ctrl| ctrl.control_id == expected_id),
-                    SceneComponent::PlatformPanel(pp) => pp
-                        .controls
-                        .iter()
-                        .any(|ctrl| ctrl.control_id == expected_id),
-                    _ => false,
-                })
-            });
             assert!(
-                !has_cue,
+                find_redacted_ctrl(&sc, expected_id).is_none(),
                 "{sv:?} must clear {expected_id} when system:unredacted.read held"
             );
         }

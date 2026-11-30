@@ -2479,7 +2479,15 @@ impl ConsoleState {
             }
             "profile-font:hurmit" => self.select_profile_font(CrtFont::Hurmit),
             "profile-font:dyslexic" => self.select_profile_font(CrtFont::OpenDyslexic),
-            "hdr-role" | "open-session-roles" | "profile-manage-roles" => self.open_session_roles(),
+            "hdr-role"
+            | "open-session-roles"
+            | "profile-manage-roles"
+            | "ci-trainway-redacted"
+            | "ci-nodes-redacted"
+            | "ci-logs-redacted"
+            | "cd-logs-redacted"
+            | "ab-logs-redacted"
+            | "obs-logs-redacted" => self.open_session_roles(),
             "roles-lock-all" | "profile-lock-timed" => {
                 if self.auth().status != AuthStatus::Active {
                     return Vec::new();
