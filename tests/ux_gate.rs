@@ -1538,3 +1538,103 @@ fn u27_obs_logs_wireframe_500_line_subpaging_zero_overflow_and_unique_dom_anchor
         }
     }
 }
+
+#[test]
+fn u28_redacted_elevate_cue_on_trainway_and_worker_nodes_clears_and_zero_overflow() {
+    use mu_console_protocol::{
+        AuthState, AuthStatus, DialogModel, FabricNode, RoleSpecDto, StepUpRequirement,
+        POLICY_CI_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
+    };
+
+    let base_policies = vec![
+        "system:dashboard.read".into(),
+        "ci:queue.read".into(),
+        "ci:repos.public.read".into(),
+        "ci:jobs.read".into(),
+        "ci:nodes.read".into(),
+    ];
+    let mk_vm = |policies: Vec<String>| ViewModel {
+        auth: AuthState {
+            status: AuthStatus::Active,
+            github_login: Some("ops".into()),
+            passkey_count: 1,
+            bound_roles: vec!["operator".into(), "super-operator".into()],
+            bound_role_specs: vec![RoleSpecDto {
+                id: "super-operator".into(),
+                display_name: Some("Super Operator".into()),
+                description: "Elevated".into(),
+                activation: mu_console_protocol::RoleActivationDto::timed(300, 300),
+                step_up: StepUpRequirement::Passkey,
+            }],
+            active_policies: policies,
+            ..AuthState::default()
+        },
+        nodes: vec![FabricNode {
+            id: "node-a".into(),
+            online: true,
+            arch: "x86_64".into(),
+            active_slots: 1,
+            max_slots: 1,
+            cpu_load_bp: 1500,
+            ram_used_mb: 1024,
+            ram_total_mb: 8192,
+            btrfs_enabled: true,
+            exclusive_locked: false,
+            last_seen_secs_ago: 1,
+            tags: vec![],
+            toolchains: vec![],
+        }],
+        ..ViewModel::default()
+    };
+
+    let mut st = ConsoleState::new();
+    st.on_worker_frame(
+        &Engine::encode_event(&DataEvent::Snapshot(mk_vm(base_policies.clone()))).expect("vm"),
+    );
+
+    for (sv, cue_id) in [
+        (SubView::Ci(CiSubView::Trainway), "ci-trainway-redacted"),
+        (SubView::Ci(CiSubView::WorkerNodes), "ci-nodes-redacted"),
+    ] {
+        let _ = st.select_subview(sv);
+        let html = render_console_with_skin(ConsoleSkin::Html, &st, Viewport::new(1512.0, 860.0));
+        assert!(html.contains(cue_id), "{sv:?} HTML missing {cue_id}");
+        assert!(
+            html.contains(r#"data-redacted-mode="true""#),
+            "{sv:?} HTML missing data-redacted-mode"
+        );
+        for &(vw, vh) in &VIEWPORTS {
+            let svg = render_console_with_skin(ConsoleSkin::Wireframe, &st, Viewport::new(vw, vh));
+            assert!(svg.contains(cue_id), "{sv:?} SVG missing {cue_id}");
+            assert_svg_zero_overflow(&svg, vw, vh, &format!("u28_{cue_id}_{vw}x{vh}"));
+        }
+    }
+
+    let _ = st.select_subview(SubView::Ci(CiSubView::Trainway));
+    let _ = st.activate_target("ci-trainway-redacted");
+    assert!(matches!(
+        st.active_dialog(),
+        Some(DialogModel::SessionRoles(_))
+    ));
+    let _ = st.dismiss_dialog();
+
+    for policy in [POLICY_CI_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ] {
+        let mut elevated = base_policies.clone();
+        elevated.push(policy.into());
+        st.on_worker_frame(
+            &Engine::encode_event(&DataEvent::Snapshot(mk_vm(elevated))).expect("vm_elev"),
+        );
+        for (sv, cue_id) in [
+            (SubView::Ci(CiSubView::Trainway), "ci-trainway-redacted"),
+            (SubView::Ci(CiSubView::WorkerNodes), "ci-nodes-redacted"),
+        ] {
+            let _ = st.select_subview(sv);
+            let html =
+                render_console_with_skin(ConsoleSkin::Html, &st, Viewport::new(1512.0, 860.0));
+            assert!(
+                !html.contains(cue_id),
+                "{sv:?} must omit {cue_id} when {policy} is active"
+            );
+        }
+    }
+}
