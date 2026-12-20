@@ -1985,6 +1985,14 @@ fn build_ci_sections(
         CiSubView::WorkerNodes => build_ci_worker_nodes(state, auth, scene),
         CiSubView::SandboxProfiles => build_ci_sandboxes(state, scene),
     }
+    if auth.status == AuthStatus::Active {
+        scene
+            .sections
+            .push(crate::m12::build_conformal_intervals_section(
+                state.client.view(),
+                "ci",
+            ));
+    }
 }
 
 fn build_ci_scorecards(
@@ -3803,6 +3811,14 @@ fn build_repo_sections(
         }
     };
     scene.sections.push(sec);
+    if auth.status == AuthStatus::Active {
+        scene.sections.push(crate::m12::build_cad_dfm_section(
+            state.client.view(),
+            auth,
+            "reg",
+            true,
+        ));
+    }
 }
 
 fn build_repo_eco_filter(state: &ConsoleState) -> StatusMatrix {
@@ -4261,6 +4277,14 @@ fn build_observe_sections(
         ObservabilitySubView::Ingress => build_obs_ingress_components(state, sec),
     };
     scene.sections.push(sec);
+    if auth.status == AuthStatus::Active {
+        scene
+            .sections
+            .push(crate::m12::build_qoe_scorecards_section(
+                state.client.view(),
+                "obs",
+            ));
+    }
 }
 
 fn build_obs_metrics_components(state: &ConsoleState, mut sec: SceneSection) -> SceneSection {
@@ -4975,6 +4999,24 @@ fn build_model_runner_sections(
         }
     };
     scene.sections.push(sec);
+    if state.auth().status == AuthStatus::Active {
+        let view = state.client.view();
+        scene
+            .sections
+            .push(crate::m12::build_qoe_scorecards_section(view, "mr"));
+        scene.sections.push(crate::m12::build_cad_dfm_section(
+            view,
+            &state.auth(),
+            "mr",
+            false,
+        ));
+        scene
+            .sections
+            .push(crate::m12::build_provenance_badges_section(view, "mr"));
+        scene
+            .sections
+            .push(crate::m12::build_conformal_intervals_section(view, "mr"));
+    }
 }
 
 fn build_mr_runtime_table(state: &ConsoleState) -> TableGrid {

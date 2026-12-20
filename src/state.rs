@@ -475,6 +475,8 @@ pub struct ConsoleState {
     pub force_filter_input_sync: Cell<bool>,
     pub aria_polite: String,
     pub aria_assertive: String,
+    pub accessibility: mu_console_protocol::AccessibilityPrefs,
+    last_polite_announce_ms: Option<u64>,
     pub pending_invite: Option<String>,
     pub pending_navigation: Option<String>,
     pub pending_external_url: Option<String>,
@@ -570,6 +572,8 @@ impl ConsoleState {
             force_filter_input_sync: Cell::new(false),
             aria_polite: String::new(),
             aria_assertive: String::new(),
+            accessibility: mu_console_protocol::AccessibilityPrefs::default(),
+            last_polite_announce_ms: None,
             pending_invite: None,
             pending_navigation: None,
             pending_external_url: None,
@@ -863,11 +867,41 @@ impl ConsoleState {
     /// Update active font preference locally and emit `UiCommand::SetCrtFont`.
     pub fn set_font(&mut self, font: CrtFont) -> UiCommand {
         self.font = font;
+        self.accessibility.font = font;
         if font == CrtFont::OpenDyslexic {
             self.lazy_dyslexic_loaded = true;
         }
         self.prefs_dirty = true;
         UiCommand::SetCrtFont(font)
+    }
+
+    /// Persist M12 accessibility pacing, reduced-motion, and live-region prefs.
+    pub fn set_accessibility_prefs(
+        &mut self,
+        prefs: mu_console_protocol::AccessibilityPrefs,
+    ) -> UiCommand {
+        let clamped = prefs.clamped();
+        self.font = clamped.font;
+        if clamped.font == CrtFont::OpenDyslexic {
+            self.lazy_dyslexic_loaded = true;
+        }
+        self.accessibility = clamped.clone();
+        self.prefs_dirty = true;
+        UiCommand::SetAccessibilityPrefs(clamped)
+    }
+
+    /// Announce a polite ARIA live-region transition while honoring the throttle window.
+    pub fn announce_polite_throttled(&mut self, msg: impl Into<String>, now_ms: u64) -> bool {
+        let throttle = u64::from(self.accessibility.live_region_throttle_ms);
+        if self
+            .last_polite_announce_ms
+            .is_some_and(|prev| now_ms.saturating_sub(prev) < throttle)
+        {
+            return false;
+        }
+        self.aria_polite = msg.into();
+        self.last_polite_announce_ms = Some(now_ms);
+        true
     }
 
     /// Toggle `Hurmit` <-> `OpenDyslexicM` and emit `UiCommand::SetCrtFont`.

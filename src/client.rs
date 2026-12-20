@@ -158,6 +158,12 @@ impl DataClient {
                 ClientUpdate::Badges(b)
             }
             DataEvent::Heartbeat { .. } => ClientUpdate::Heartbeat,
+            DataEvent::PrefetchStatus(ps) => {
+                if let Some(v) = self.view.as_mut() {
+                    v.prefetch_status = Some(ps);
+                }
+                ClientUpdate::Heartbeat
+            }
             DataEvent::Error(UiError::VersionMismatch { expected, found }) => {
                 self.mismatch(expected, found)
             }
