@@ -85,7 +85,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mu-console-data"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-data.git?branch=main#6a0bd23c30322c9790bf5646885c351017ce3af8"
+source = "git+https://github.com/LMA1980/mu-console-data.git?branch=main#9f3b6d63068c066b1d71a09cf0961d9c4bce3a0f"
 dependencies = [
  "js-sys",
  "mu-console-protocol",
@@ -99,7 +99,7 @@ dependencies = [
 [[package]]
 name = "mu-console-layout"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-layout.git?branch=main#c9c79fd90102c56c41a396829ea28adbfed644e9"
+source = "git+https://github.com/LMA1980/mu-console-layout.git?branch=main#5150597389756a735d0af46b08f5bae3aa35ed6b"
 dependencies = [
  "mu-console-protocol",
  "mu-console-theme",
@@ -108,7 +108,7 @@ dependencies = [
 [[package]]
 name = "mu-console-protocol"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-protocol.git?branch=main#424810225b99e5a2d28e2a169ceb14604bf5b8a9"
+source = "git+https://github.com/LMA1980/mu-console-protocol.git?branch=main#9c77591fd2fde2ff981b3837e697baf2838c1697"
 dependencies = [
  "postcard",
  "serde",
@@ -117,7 +117,7 @@ dependencies = [
 [[package]]
 name = "mu-console-theme"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-theme.git?branch=main#51c729a8612e3ec32ab485678c56290cc7efd612"
+source = "git+https://github.com/LMA1980/mu-console-theme.git?branch=main#be762e17b9b3ea93056e3dad32f98e42b52b491b"
 
 [[package]]
 name = "mu-console-ui"
@@ -214,9 +214,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

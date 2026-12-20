@@ -738,7 +738,7 @@ fn enrich_wireframe_dialog(svg: String, state: &ConsoleState, vp: SceneViewport)
             );
             let _ = write!(
                 frag,
-                r##"<text x="{bx:.2}" y="{y1:.2}" fill="#e6edf3" font-family="MuCRT, monospace" font-size="10.0">{l1}</text><text x="{bx:.2}" y="{y2:.2}" fill="#8b949e" font-family="MuCRT, monospace" font-size="9.5">{l2}</text>"##,
+                r##"<text x="{bx:.2}" y="{y1:.2}" fill="#e6edf3" font-family="MuCRT, monospace" font-size="10.0">{l1}</text><text x="{bx:.2}" y="{y2:.2}" fill="#98a2ad" font-family="MuCRT, monospace" font-size="9.5">{l2}</text>"##,
                 bx = body_x,
                 y1 = content_y + 14.0,
                 l1 = escape_html(&line1),
