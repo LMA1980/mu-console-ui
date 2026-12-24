@@ -14,6 +14,7 @@ pub mod boot;
 pub mod client;
 pub mod components;
 pub mod copy;
+pub mod dom_patch;
 pub mod m12;
 pub mod roles;
 pub mod router;
