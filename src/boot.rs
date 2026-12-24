@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use js_sys::{Array, ArrayBuffer, Date, Function, Object, Promise, Reflect, Uint8Array, JSON};
 use mu_console_layout::{SafeArea, Viewport};
-use mu_console_protocol::{dto::paths, AuthStatus, UiCommand, WorkerConfig};
+use mu_console_protocol::{dto::paths, AuthStatus, ConsoleSkin, UiCommand, WorkerConfig};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
@@ -23,6 +23,10 @@ use crate::components::{
     filter_placeholder_for_state, render_console, render_html_shell, strip_lease_timer_values,
 };
 use crate::copy;
+use crate::dom_patch::{
+    diff_html_scenes, plan_touches_obs_logs, should_defer_background_repaint, DomPatchOp,
+    ScenePatchPlan,
+};
 use crate::roles::resolve_lease_timer_text;
 use crate::router::{format_hash, has_explicit_route};
 use crate::state::{
@@ -39,11 +43,24 @@ use crate::webauthn::{
 thread_local! {
     static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
     static LAST_RENDER: RefCell<String> = const { RefCell::new(String::new()) };
+    static LAST_RENDER_RAW: RefCell<String> = const { RefCell::new(String::new()) };
     static LAST_HEADER_ROLES_KEY: RefCell<String> = const { RefCell::new(String::new()) };
     static LAST_SHELL_AUTH: RefCell<Option<(AuthStatus, bool, bool)>> = const { RefCell::new(None) };
     static POINTER_DOWN_AT_MS: RefCell<Option<u64>> = const { RefCell::new(None) };
     static DEFERRED_REPAINT: Cell<bool> = const { Cell::new(false) };
     static LAST_OBS_SCROLL_TRIGGER: Cell<(u64, u32, usize, i8)> = const { Cell::new((0, 0, 0, 0)) };
+}
+
+fn has_active_text_selection(win: &web_sys::Window) -> bool {
+    win.get_selection()
+        .ok()
+        .flatten()
+        .is_some_and(|sel| sel.range_count() > 0 && !sel.is_collapsed())
+}
+
+fn should_defer_repaint() -> bool {
+    let has_selection = web_sys::window().is_some_and(|w| has_active_text_selection(&w));
+    should_defer_background_repaint(is_pointer_press_active(), has_selection)
 }
 
 fn now_ms() -> u64 {
@@ -346,6 +363,65 @@ fn restore_obs_log_anchor(
     el.set_scroll_top(prev_scroll.max(0));
 }
 
+fn apply_scene_patch(dash: &Element, plan: &ScenePatchPlan) -> bool {
+    let ScenePatchPlan::Patch(ops) = plan else {
+        return false;
+    };
+    for op in ops {
+        match op {
+            DomPatchOp::ReplaceOuterHtml { selector, html } => {
+                let Ok(Some(el)) = dash.query_selector(selector) else {
+                    return false;
+                };
+                el.set_outer_html(html);
+            }
+            DomPatchOp::ReplaceInnerHtml { selector, html } => {
+                let Ok(Some(el)) = dash.query_selector(selector) else {
+                    return false;
+                };
+                el.set_inner_html(html);
+            }
+            DomPatchOp::Remove { selector } => {
+                if let Ok(Some(el)) = dash.query_selector(selector) {
+                    el.remove();
+                }
+            }
+            DomPatchOp::InsertAdjacentHtmlEnd { selector, html } => {
+                let target = if selector == "#muconsole-dashboard" {
+                    Some(dash.clone())
+                } else {
+                    dash.query_selector(selector).ok().flatten()
+                };
+                let Some(el) = target else {
+                    return false;
+                };
+                if el.insert_adjacent_html("beforeend", html).is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn sync_live_region(doc: &web_sys::Document, id: &str, text: &str, sync_title: bool) {
+    let Some(el) = doc.get_element_by_id(id) else {
+        return;
+    };
+    if el.text_content().as_deref() != Some(text) {
+        el.set_text_content(Some(text));
+    }
+    if sync_title {
+        if text.is_empty() {
+            if el.get_attribute("title").is_some() {
+                let _ = el.remove_attribute("title");
+            }
+        } else if el.get_attribute("title").as_deref() != Some(text) {
+            let _ = el.set_attribute("title", text);
+        }
+    }
+}
+
 fn repaint(st: &ConsoleState) {
     let Some(win) = web_sys::window() else {
         return;
@@ -380,50 +456,115 @@ fn repaint(st: &ConsoleState) {
     });
 
     let focus_snapshot = capture_focus(&doc);
-    let dash = doc.get_element_by_id("muconsole-dashboard");
+    let shell_opt = doc.get_element_by_id("muconsole-shell");
+    let dash_opt = doc.get_element_by_id("muconsole-dashboard");
 
-    if let (Some(dash), false) = (dash, shell_auth_changed) {
-        let content_changed = LAST_RENDER.with(|last| {
+    if let (Some(shell), Some(dash)) = (shell_opt, dash_opt) {
+        let auth_slug = auth_status_slug(auth.status);
+        if shell_auth_changed {
+            if let Some(assertive) = doc.get_element_by_id("muconsole-aria-assertive") {
+                while let Some(sib) = assertive.next_element_sibling() {
+                    sib.remove();
+                }
+                let _ = assertive.insert_adjacent_html(
+                    "afterend",
+                    &crate::components::render_header_tail_html(st),
+                );
+            }
+            let roles_key = strip_lease_timer_values(&st.format_header_roles_html());
+            LAST_HEADER_ROLES_KEY.with(|last| *last.borrow_mut() = roles_key);
+        }
+
+        let (content_changed, prev_raw) = LAST_RENDER.with(|last| {
             let mut prev = last.borrow_mut();
             if *prev == rendered_key {
-                false
+                (false, String::new())
             } else {
                 prev.clone_from(&rendered_key);
-                true
+                let old_raw = LAST_RENDER_RAW.with(|raw_slot| {
+                    std::mem::replace(&mut *raw_slot.borrow_mut(), rendered.clone())
+                });
+                (true, old_raw)
             }
         });
         if content_changed {
-            let obs_anchor = capture_obs_log_anchor(&doc, st);
-            let reset_scroll = st.reset_obs_log_scroll.replace(false);
-            dash.set_inner_html(&rendered);
-            restore_obs_log_anchor(&doc, reset_scroll, obs_anchor);
-            restore_focus(&doc, focus_snapshot);
+            if eff_skin == ConsoleSkin::Html && !prev_raw.is_empty() {
+                let plan = diff_html_scenes(&prev_raw, &rendered);
+                match plan {
+                    ScenePatchPlan::NoOp => {}
+                    ScenePatchPlan::ReplaceDashboard => {
+                        let obs_anchor = capture_obs_log_anchor(&doc, st);
+                        let reset_scroll = st.reset_obs_log_scroll.replace(false);
+                        dash.set_inner_html(&rendered);
+                        restore_obs_log_anchor(&doc, reset_scroll, obs_anchor);
+                        restore_focus(&doc, focus_snapshot);
+                    }
+                    ScenePatchPlan::Patch(_) => {
+                        let touches_obs = plan_touches_obs_logs(&plan);
+                        let obs_anchor = if touches_obs {
+                            capture_obs_log_anchor(&doc, st)
+                        } else {
+                            None
+                        };
+                        let reset_scroll = if touches_obs {
+                            st.reset_obs_log_scroll.replace(false)
+                        } else {
+                            false
+                        };
+                        if !apply_scene_patch(&dash, &plan) {
+                            let fallback_anchor = if touches_obs {
+                                obs_anchor
+                            } else {
+                                capture_obs_log_anchor(&doc, st)
+                            };
+                            let fallback_reset = if touches_obs {
+                                reset_scroll
+                            } else {
+                                st.reset_obs_log_scroll.replace(false)
+                            };
+                            dash.set_inner_html(&rendered);
+                            restore_obs_log_anchor(&doc, fallback_reset, fallback_anchor);
+                        } else if touches_obs {
+                            restore_obs_log_anchor(&doc, reset_scroll, obs_anchor);
+                        }
+                        restore_focus(&doc, focus_snapshot);
+                    }
+                }
+            } else {
+                let obs_anchor = capture_obs_log_anchor(&doc, st);
+                let reset_scroll = st.reset_obs_log_scroll.replace(false);
+                dash.set_inner_html(&rendered);
+                restore_obs_log_anchor(&doc, reset_scroll, obs_anchor);
+                restore_focus(&doc, focus_snapshot);
+            }
         }
 
-        if let Some(shell) = doc.get_element_by_id("muconsole-shell") {
-            let auth_slug = auth_status_slug(auth.status);
-            let font_css = crate::components::font_stack_css(st.font);
-            let _ = shell.set_attribute("data-crt-font", font_slug(st.font));
-            let _ = shell.set_attribute("data-font", font_css);
-            let _ = shell.set_attribute(
-                "style",
-                &format!("--font-crt:{font_css};--font-active:{font_css}"),
-            );
-            let _ = shell.set_attribute("data-skin", skin_slug(eff_skin));
-            let _ = shell.set_attribute(
-                "data-lazy-dyslexic",
-                if st.lazy_dyslexic_loaded {
-                    "true"
-                } else {
-                    "false"
-                },
-            );
-            let _ = shell.set_attribute("data-area", st.route.area.slug());
-            let _ = shell.set_attribute("data-subview", st.route.subview.slug());
-            let _ = shell.set_attribute("data-auth-state", auth_slug);
+        let font_css = crate::components::font_stack_css(st.font);
+        let _ = shell.set_attribute("data-crt-font", font_slug(st.font));
+        let _ = shell.set_attribute("data-font", font_css);
+        let _ = shell.set_attribute(
+            "style",
+            &format!("--font-crt:{font_css};--font-active:{font_css}"),
+        );
+        let _ = shell.set_attribute("data-skin", skin_slug(eff_skin));
+        let _ = shell.set_attribute(
+            "data-lazy-dyslexic",
+            if st.lazy_dyslexic_loaded {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        let _ = shell.set_attribute("data-area", st.route.area.slug());
+        let _ = shell.set_attribute("data-subview", st.route.subview.slug());
+        let _ = shell.set_attribute("data-auth-state", auth_slug);
 
+        if !shell_auth_changed {
             if let Some(font_btn) = doc.get_element_by_id("muconsole-font-toggle") {
-                font_btn.set_text_content(Some(&crate::components::font_toggle_label(st.font)));
+                let label = crate::components::font_toggle_label(st.font);
+                if font_btn.text_content().as_deref() != Some(label.as_str()) {
+                    font_btn.set_text_content(Some(&label));
+                }
             }
             if let Some(roles_btn) = doc.get_element_by_id("muconsole-roles-btn") {
                 let roles_html = st.format_header_roles_html();
@@ -459,21 +600,23 @@ fn repaint(st: &ConsoleState) {
                         }
                     }
                 };
-                let _ = auth_link.set_attribute("href", &href);
-                let _ = auth_link.set_attribute("data-auth-state", auth_slug);
-                auth_link.set_text_content(Some(label));
+                if auth_link.get_attribute("href").as_deref() != Some(href.as_str()) {
+                    let _ = auth_link.set_attribute("href", &href);
+                }
+                if auth_link.get_attribute("data-auth-state").as_deref() != Some(auth_slug) {
+                    let _ = auth_link.set_attribute("data-auth-state", auth_slug);
+                }
+                if auth_link.text_content().as_deref() != Some(label) {
+                    auth_link.set_text_content(Some(label));
+                }
             }
         }
         repaint_lease_timers(st);
         if st.lazy_dyslexic_loaded {
             ensure_dyslexic_stylesheet(&doc);
         }
-        if let Some(polite) = doc.get_element_by_id("muconsole-aria-polite") {
-            polite.set_text_content(Some(&st.aria_polite));
-        }
-        if let Some(assertive) = doc.get_element_by_id("muconsole-aria-assertive") {
-            assertive.set_text_content(Some(&st.aria_assertive));
-        }
+        sync_live_region(&doc, "muconsole-aria-polite", &st.aria_polite, false);
+        sync_live_region(&doc, "muconsole-aria-assertive", &st.aria_assertive, true);
         if let Some(input) = doc
             .get_element_by_id("muconsole-filter")
             .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
@@ -500,10 +643,12 @@ fn repaint(st: &ConsoleState) {
         let reset_scroll = st.reset_obs_log_scroll.replace(false);
         st.force_filter_input_sync.set(false);
         LAST_RENDER.with(|last| *last.borrow_mut() = rendered_key);
+        LAST_RENDER_RAW.with(|raw| raw.borrow_mut().clone_from(&rendered));
         let roles_key = strip_lease_timer_values(&st.format_header_roles_html());
         LAST_HEADER_ROLES_KEY.with(|last| *last.borrow_mut() = roles_key);
         let html = render_html_shell(&rendered, st);
         body.set_inner_html(&html);
+        sync_live_region(&doc, "muconsole-aria-assertive", &st.aria_assertive, true);
         restore_obs_log_anchor(&doc, reset_scroll, obs_anchor);
         if st.lazy_dyslexic_loaded {
             ensure_dyslexic_stylesheet(&doc);
@@ -1364,7 +1509,7 @@ pub fn start() {
                     send(&worker_for_msg, &UiCommand::Subscribe(st.route.clone()));
                 }
                 sync_browser_state(&mut st);
-                if is_pointer_press_active() {
+                if should_defer_repaint() {
                     DEFERRED_REPAINT.with(|d| d.set(true));
                 } else {
                     repaint(&st);
@@ -1377,7 +1522,7 @@ pub fn start() {
             | ClientUpdate::Connection(_)
             | ClientUpdate::Badges(_)
             | ClientUpdate::Error(_) => {
-                if is_pointer_press_active() {
+                if should_defer_repaint() {
                     DEFERRED_REPAINT.with(|d| d.set(true));
                 } else {
                     repaint(&st);
@@ -1460,6 +1605,9 @@ pub fn start() {
                 if DEFERRED_REPAINT.with(|d| d.get()) {
                     let state_for_flush = Rc::clone(&state_for_up);
                     let flush = Closure::once(move || {
+                        if web_sys::window().is_some_and(|w| has_active_text_selection(&w)) {
+                            return;
+                        }
                         if DEFERRED_REPAINT.with(|d| d.replace(false)) {
                             let st = state_for_flush.borrow();
                             repaint(&st);
@@ -1511,7 +1659,11 @@ pub fn start() {
                     if let Some(req) = maybe_webauthn {
                         spawn_webauthn(Rc::clone(&state_for_click), worker_for_click.clone(), req);
                     }
-                } else if DEFERRED_REPAINT.with(|d| d.replace(false)) {
+                } else if DEFERRED_REPAINT.with(|d| d.get()) {
+                    if web_sys::window().is_some_and(|w| has_active_text_selection(&w)) {
+                        return;
+                    }
+                    DEFERRED_REPAINT.with(|d| d.set(false));
                     let st = state_for_click.borrow();
                     repaint(&st);
                 }
@@ -1788,6 +1940,28 @@ pub fn start() {
                 true,
             );
             on_scroll.forget();
+        }
+
+        // Flush deferred background repaints once an active text selection collapses.
+        {
+            let state_for_sel = Rc::clone(&state);
+            let on_selectionchange = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+                if !DEFERRED_REPAINT.with(|d| d.get()) || is_pointer_press_active() {
+                    return;
+                }
+                if web_sys::window().is_some_and(|w| has_active_text_selection(&w)) {
+                    return;
+                }
+                if DEFERRED_REPAINT.with(|d| d.replace(false)) {
+                    let st = state_for_sel.borrow();
+                    repaint(&st);
+                }
+            });
+            let _ = doc.add_event_listener_with_callback(
+                "selectionchange",
+                on_selectionchange.as_ref().unchecked_ref(),
+            );
+            on_selectionchange.forget();
         }
 
         // Tab visibility throttling.

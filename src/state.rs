@@ -499,6 +499,8 @@ pub struct ConsoleState {
     last_lease_tick_ms: u64,
     last_activity_at_ms: u64,
     worker_error_announced: bool,
+    worker_error_distinct_count: u32,
+    last_worker_error_msg: Option<String>,
     obs_jump_to_latest_pending: bool,
     prev_obs_window_start: Option<u32>,
     prev_obs_search_active: bool,
@@ -596,6 +598,8 @@ impl ConsoleState {
             last_lease_tick_ms: 0,
             last_activity_at_ms: 0,
             worker_error_announced: false,
+            worker_error_distinct_count: 0,
+            last_worker_error_msg: None,
             obs_jump_to_latest_pending: false,
             prev_obs_window_start: None,
             prev_obs_search_active: false,
@@ -1112,6 +1116,8 @@ impl ConsoleState {
                 if matches!(&update, ClientUpdate::View) && self.worker_error_announced {
                     self.aria_assertive.clear();
                     self.worker_error_announced = false;
+                    self.worker_error_distinct_count = 0;
+                    self.last_worker_error_msg = None;
                 }
                 self.sync_from_view_model();
             }
@@ -1121,7 +1127,18 @@ impl ConsoleState {
             ClientUpdate::Error(err) => {
                 self.awaiting_obs_search_reply = false;
                 if self.auth().status == AuthStatus::Active {
-                    self.aria_assertive = format_worker_error(err);
+                    let msg = format_worker_error(err);
+                    if self.last_worker_error_msg.as_deref() != Some(msg.as_str()) {
+                        self.worker_error_distinct_count =
+                            self.worker_error_distinct_count.saturating_add(1);
+                        self.last_worker_error_msg = Some(msg.clone());
+                    }
+                    self.aria_assertive = if self.worker_error_distinct_count > 1 {
+                        let earlier = self.worker_error_distinct_count - 1;
+                        format!("{msg} (+{earlier} earlier errors)")
+                    } else {
+                        msg
+                    };
                     self.worker_error_announced = true;
                 }
             }
@@ -4017,6 +4034,46 @@ mod tests {
         let ok_patch = encode(&DataEvent::Patch(Vec::new())).expect("encode patch");
         assert_eq!(st.on_worker_frame(&ok_patch), ClientUpdate::View);
         assert!(st.aria_assertive.is_empty());
+
+        // Consecutive identical worker errors deduplicate; distinct errors report earlier count.
+        let err_a = encode(&DataEvent::Error(UiError::Http {
+            status: 502,
+            message: "bad gateway".into(),
+        }))
+        .expect("encode err_a");
+        assert!(matches!(st.on_worker_frame(&err_a), ClientUpdate::Error(_)));
+        assert_eq!(st.aria_assertive, "Request failed (HTTP 502): bad gateway");
+        assert!(matches!(st.on_worker_frame(&err_a), ClientUpdate::Error(_)));
+        assert_eq!(st.aria_assertive, "Request failed (HTTP 502): bad gateway");
+
+        let err_b = encode(&DataEvent::Error(UiError::Http {
+            status: 503,
+            message: "service unavailable".into(),
+        }))
+        .expect("encode err_b");
+        assert!(matches!(st.on_worker_frame(&err_b), ClientUpdate::Error(_)));
+        assert_eq!(
+            st.aria_assertive,
+            "Request failed (HTTP 503): service unavailable (+1 earlier errors)"
+        );
+        assert!(matches!(st.on_worker_frame(&err_b), ClientUpdate::Error(_)));
+        assert_eq!(
+            st.aria_assertive,
+            "Request failed (HTTP 503): service unavailable (+1 earlier errors)"
+        );
+
+        let err_c = encode(&DataEvent::Error(UiError::Stream("disconnected".into())))
+            .expect("encode err_c");
+        assert!(matches!(st.on_worker_frame(&err_c), ClientUpdate::Error(_)));
+        assert_eq!(
+            st.aria_assertive,
+            "Live stream interrupted: disconnected (+2 earlier errors)"
+        );
+
+        assert_eq!(st.on_worker_frame(&ok_patch), ClientUpdate::View);
+        assert!(st.aria_assertive.is_empty());
+        assert!(matches!(st.on_worker_frame(&err_a), ClientUpdate::Error(_)));
+        assert_eq!(st.aria_assertive, "Request failed (HTTP 502): bad gateway");
 
         // Escape clearing filter on Logs sets force_filter_input_sync and reset_obs_log_scroll.
         st.set_filter_query("muregist", 2_000);

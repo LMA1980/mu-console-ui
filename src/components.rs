@@ -976,42 +976,12 @@ fn render_user_profile_tabs_html(state: &ConsoleState) -> String {
     out
 }
 
-/// Wrap the rendered scene content (HTML or SVG) inside the semantic console
-/// application shell (`#muconsole-shell`).
-///
-/// When `content` is pure SVG (`WireframeSkin`), all shell tags remain
-/// XML-well-formed so XML DOM tests (`roxmltree::Document::parse`) validate
-/// cleanly.
-#[must_use]
-pub fn render_html_shell(content: &str, state: &ConsoleState) -> String {
+/// Render the auth-dependent header elements emitted immediately after
+/// `#muconsole-aria-assertive` inside `#muconsole-header`.
+pub(crate) fn render_header_tail_html(state: &ConsoleState) -> String {
     let auth = state.auth();
-    let skin_str = state.effective_skin().as_str();
-    let crt_font_slug = crate::state::font_slug(state.font);
-    let font_css = font_stack_css(state.font);
-
-    let placeholder = escape_html(filter_placeholder_for_state(state));
-    let filter_disabled_attr = if state.is_filter_applicable() {
-        ""
-    } else {
-        r#" disabled="disabled" aria-disabled="true""#
-    };
-    let filter_val = escape_html(&state.filter_query);
-    let polite = escape_html(&state.aria_polite);
-    let assertive = escape_html(&state.aria_assertive);
-
-    let mut styles = String::from(
-        "#muconsole-shell{display:flex;flex-direction:column;}\
-         #muconsole-filter{font-size:16px;}\
-         .skip-link{position:absolute;left:-9999px;top:auto;}\
-         .skip-link:focus{position:static;}",
-    );
-    if state.lazy_dyslexic_loaded {
-        styles.push_str(DYSLEXIC_FONT_FACE_CSS);
-    }
-
     let font_toggle_btn = font_toggle_label(state.font);
-
-    let header_tail = match auth.status {
+    match auth.status {
         AuthStatus::Unresolved => {
             if state.session_probe_error().is_some() {
                 let href = escape_html(&state.sign_out_href());
@@ -1065,7 +1035,42 @@ pub fn render_html_shell(content: &str, state: &ConsoleState) -> String {
                 escape_html(copy::SIGN_OUT_LABEL),
             )
         }
+    }
+}
+
+/// Wrap the rendered scene content (HTML or SVG) inside the semantic console
+/// application shell (`#muconsole-shell`).
+///
+/// When `content` is pure SVG (`WireframeSkin`), all shell tags remain
+/// XML-well-formed so XML DOM tests (`roxmltree::Document::parse`) validate
+/// cleanly.
+#[must_use]
+pub fn render_html_shell(content: &str, state: &ConsoleState) -> String {
+    let skin_str = state.effective_skin().as_str();
+    let crt_font_slug = crate::state::font_slug(state.font);
+    let font_css = font_stack_css(state.font);
+
+    let placeholder = escape_html(filter_placeholder_for_state(state));
+    let filter_disabled_attr = if state.is_filter_applicable() {
+        ""
+    } else {
+        r#" disabled="disabled" aria-disabled="true""#
     };
+    let filter_val = escape_html(&state.filter_query);
+    let polite = escape_html(&state.aria_polite);
+    let assertive = escape_html(&state.aria_assertive);
+
+    let mut styles = String::from(
+        "#muconsole-shell{display:flex;flex-direction:column;}\
+         #muconsole-filter{font-size:16px;}\
+         .skip-link{position:absolute;left:-9999px;top:auto;}\
+         .skip-link:focus{position:static;}",
+    );
+    if state.lazy_dyslexic_loaded {
+        styles.push_str(DYSLEXIC_FONT_FACE_CSS);
+    }
+
+    let header_tail = render_header_tail_html(state);
 
     let skip_label = escape_html(copy::SKIP_TO_MAIN);
     let aria_label = escape_html(copy::FILTER_ARIA_LABEL);
