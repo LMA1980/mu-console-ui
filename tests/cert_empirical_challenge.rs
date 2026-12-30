@@ -231,6 +231,7 @@ fn test_empirical_store_live_empty_endpoints_zero_synthetic_data() {
         Input::CiQueue(CiQueueDto {
             queue_depth: 0,
             concurrency: 0,
+            stats: Default::default(),
             active_jobs: vec![],
             queued_jobs: vec![],
             recent_jobs: vec![],

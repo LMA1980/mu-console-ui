@@ -7,12 +7,13 @@ use std::collections::BTreeSet;
 
 use mu_console_layout::{scorecard_page_capacity, SafeArea, Viewport};
 use mu_console_protocol::{
-    AbDeploySubView, Area, AuthState, AuthStatus, CiJobSummary, CiSubView, ConsoleSkin, CrtFont,
-    DataSource, DialogModel, LogSeverity, MaintenanceMode, ObsLogWindowMeta, ObservabilitySubView,
-    OtelLogEntry, PackageEcosystem, PasskeyEnrollmentGateModel, RepoId, RepoScore,
-    RiskConfirmAction, RiskConfirmDialogModel, Route, SessionRoleDescriptor,
-    SessionRolesDialogModel, SmartscapeLayer, SubView, SubmoduleId, SubsystemId, UiCommand,
-    UiError, UserProfileDialogModel, UserProfileTab, ViewModel, Visibility,
+    format_job_id, AbDeploySubView, Area, AuthState, AuthStatus, CiJobSummary, CiQueueFilter,
+    CiSubView, ConsoleSkin, CrtFont, DataSource, DialogModel, LogSeverity, MaintenanceMode,
+    ObsLogWindowMeta, ObservabilitySubView, OtelLogEntry, PackageEcosystem,
+    PasskeyEnrollmentGateModel, RepoId, RepoScore, RiskConfirmAction, RiskConfirmDialogModel,
+    Route, SessionRoleDescriptor, SessionRolesDialogModel, SmartscapeLayer, SubView, SubmoduleId,
+    SubsystemId, SubsystemStatus, UiCommand, UiError, UserProfileDialogModel, UserProfileTab,
+    ViewModel, Visibility,
 };
 use mu_console_theme::metrics::{CrtFontMetrics, HURMIT, OPEN_DYSLEXIC};
 
@@ -1053,7 +1054,11 @@ impl ConsoleState {
                 })
             })
             .unwrap_or_else(|| RepoId::new("LMA1980", "mu-console"));
-        let job_id_str = format!("{job_id:06}");
+        let job_id_str = if ((job_id >> 24) & 0x7FFF_FFFF) >= 1_000_000_000 {
+            format_job_id(job_id)
+        } else {
+            format!("{job_id:06}")
+        };
         let dlg = DialogModel::RiskConfirm(RiskConfirmDialogModel {
             action: RiskConfirmAction::RestartCiJob {
                 job_id,
@@ -2239,6 +2244,74 @@ impl ConsoleState {
                 return self.restart_job(job_id).into_iter().collect();
             }
         }
+        if let Some(job_str) = id.strip_prefix("ci-job-cancel:") {
+            if let Ok(job_id) = job_str.parse::<u64>() {
+                if !self.auth().has_policy("ci:jobs.restart") {
+                    self.aria_polite = copy::AUTH_DENIED_STATUS.into();
+                    return Vec::new();
+                }
+                return vec![UiCommand::CancelJob {
+                    job_id,
+                    reason: None,
+                }];
+            }
+        }
+        if let Some(idx_str) = id.strip_prefix("ab-gate-test-select:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                self.selected_test_idx = idx;
+                return Vec::new();
+            }
+        }
+        if let Some(node_id) = id.strip_prefix("ci-node-select:") {
+            self.selected_node_id = if self.selected_node_id.as_deref() == Some(node_id) {
+                None
+            } else {
+                Some(node_id.into())
+            };
+            return Vec::new();
+        }
+        if let Some(trace_id) = id.strip_prefix("obs-trace-select:") {
+            self.selected_trace_id = if self.selected_trace_id.as_deref() == Some(trace_id) {
+                None
+            } else {
+                Some(trace_id.into())
+            };
+            return Vec::new();
+        }
+        if let Some(win) = id.strip_prefix("obs-metrics-window:") {
+            let norm = match win {
+                "5m" => "5m",
+                "24h" => "24h",
+                _ => "1h",
+            };
+            return vec![UiCommand::SetMetricsWindow {
+                window: norm.into(),
+            }];
+        }
+        if let Some(mode_str) = id.strip_prefix("platform-maint-mode:") {
+            self.platform_form.maintenance_mode = match mode_str {
+                "in-maintenance" => MaintenanceMode::Manual(SubsystemStatus::InMaintenance),
+                "partial-maintenance" => {
+                    MaintenanceMode::Manual(SubsystemStatus::PartialMaintenance)
+                }
+                "offline" => MaintenanceMode::Manual(SubsystemStatus::Offline),
+                "degraded" => MaintenanceMode::Manual(SubsystemStatus::Degraded),
+                _ => MaintenanceMode::Auto,
+            };
+            return Vec::new();
+        }
+        if let Some(ttl_str) = id.strip_prefix("platform-maint-ttl:") {
+            if let Ok(secs) = ttl_str.parse::<u64>() {
+                self.platform_form.maintenance_auto_clear_secs = (secs > 0).then_some(secs);
+                return Vec::new();
+            }
+        }
+        if let Some(ttl_str) = id.strip_prefix("platform-invite-ttl:") {
+            if let Ok(secs) = ttl_str.parse::<u64>() {
+                self.platform_form.invite_ttl_secs = secs.max(300);
+                return Vec::new();
+            }
+        }
         if let Some(dep_id) = id.strip_prefix("ab-rollback:") {
             return self.open_ab_rollback_confirm(dep_id);
         }
@@ -2570,23 +2643,43 @@ impl ConsoleState {
                 self.rotate_inner(1, now_ms);
                 Vec::new()
             }
+            "hdr-live-toggle" => {
+                let paused = self.client.view().is_some_and(|v| v.live_paused);
+                vec![UiCommand::SetLivePaused { paused: !paused }]
+            }
+            "hdr-refresh" => vec![UiCommand::RefreshActive],
             "ci-queue-filter" => {
-                self.ci_queue_filter = (self.ci_queue_filter + 1) % 3;
+                self.ci_queue_filter = (self.ci_queue_filter + 1) % 6;
                 self.subview_page = 0;
                 Vec::new()
             }
             "ci-queue-filter:all" => {
-                self.ci_queue_filter = 0;
+                self.ci_queue_filter = CiQueueFilter::All as u8;
                 self.subview_page = 0;
                 Vec::new()
             }
             "ci-queue-filter:running" => {
-                self.ci_queue_filter = 1;
+                self.ci_queue_filter = CiQueueFilter::Running as u8;
+                self.subview_page = 0;
+                Vec::new()
+            }
+            "ci-queue-filter:queued" => {
+                self.ci_queue_filter = CiQueueFilter::Queued as u8;
+                self.subview_page = 0;
+                Vec::new()
+            }
+            "ci-queue-filter:passing" => {
+                self.ci_queue_filter = CiQueueFilter::Passing as u8;
                 self.subview_page = 0;
                 Vec::new()
             }
             "ci-queue-filter:failed" => {
-                self.ci_queue_filter = 2;
+                self.ci_queue_filter = CiQueueFilter::Failed as u8;
+                self.subview_page = 0;
+                Vec::new()
+            }
+            "ci-queue-filter:skipped" => {
+                self.ci_queue_filter = CiQueueFilter::Skipped as u8;
                 self.subview_page = 0;
                 Vec::new()
             }
@@ -3669,12 +3762,30 @@ mod tests {
         // CI queue & Observability filter target controls.
         st.subview_page = 3;
         assert!(st.activate_target("ci-queue-filter:running").is_empty());
-        assert_eq!(st.ci_queue_filter, 1);
+        assert_eq!(st.ci_queue_filter, CiQueueFilter::Running as u8);
         assert_eq!(st.subview_page, 0);
         assert!(st.activate_target("ci-queue-filter:all").is_empty());
-        assert_eq!(st.ci_queue_filter, 0);
+        assert_eq!(st.ci_queue_filter, CiQueueFilter::All as u8);
         assert!(st.activate_target("ci-queue-filter:failed").is_empty());
-        assert_eq!(st.ci_queue_filter, 2);
+        assert_eq!(st.ci_queue_filter, CiQueueFilter::Failed as u8);
+        assert!(st.activate_target("ci-queue-filter:skipped").is_empty());
+        assert_eq!(st.ci_queue_filter, CiQueueFilter::Skipped as u8);
+        assert!(st.activate_target("ab-gate-test-select:2").is_empty());
+        assert_eq!(st.selected_test_idx, 2);
+        assert!(st
+            .activate_target("platform-maint-mode:in-maintenance")
+            .is_empty());
+        assert_eq!(
+            st.platform_form.maintenance_mode,
+            MaintenanceMode::Manual(SubsystemStatus::InMaintenance)
+        );
+        assert!(st.activate_target("platform-maint-ttl:300").is_empty());
+        assert_eq!(st.platform_form.maintenance_auto_clear_secs, Some(300));
+        let win_cmds = st.activate_target("obs-metrics-window:24h");
+        assert!(win_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::SetMetricsWindow { window } if window == "24h"
+        )));
 
         st.apply_hash("#/observe/smartscape");
         assert_eq!(
@@ -3748,6 +3859,7 @@ mod tests {
             benchmark_summary: String::new(),
             stages: vec![],
             raw_log_lines: vec!["compiling crate\n".into(), "LOG_NEEDLE failed\n".into()],
+            ..CiJobSummary::default()
         };
         job.raw_log_lines.push("finished".into());
 

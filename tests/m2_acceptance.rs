@@ -145,8 +145,10 @@ fn m2_50_cold_boot_unresolved_fail_closed_and_anonymous_public_ci() {
                     duration_secs: 0,
                     exit_code: 0,
                     skip_reason: Some(SkipReason::ConditionNotMet),
+                    ..CiJobStage::default()
                 }],
                 raw_log_lines: vec!["RAW_INTERNAL_LOG_LINE_MUST_NOT_LEAK".into()],
+                ..CiJobSummary::default()
             },
             CiJobSummary {
                 job_id_str: "job-1000-cafe1234".into(),
@@ -892,6 +894,7 @@ fn m2_71_dashboard_orthogonal_split_registry_copy_anonymous_gating_and_tones() {
                 duration_secs: 12,
                 exit_code: 1,
                 skip_reason: Some(SkipReason::Other("clippy error".into())),
+                ..CiJobStage::default()
             }],
             ..CiJobSummary::default()
         }],
@@ -1834,6 +1837,7 @@ fn m2_93_ci_job_scope_and_live_application_cards_exclude_ci_inner_step_alerts() 
                 duration_secs: 2,
                 exit_code: 1,
                 skip_reason: None,
+                ..CiJobStage::default()
             }],
             ..CiJobSummary::default()
         }],
@@ -2319,6 +2323,7 @@ fn multi_area_fixture_vm(auth: AuthState) -> ViewModel {
                     duration_secs: 14,
                     exit_code: 0,
                     skip_reason: None,
+                    ..CiJobStage::default()
                 }],
                 raw_log_lines: vec![
                     "LOG_NEEDLE running rvv tile".into(),
@@ -2342,6 +2347,7 @@ fn multi_area_fixture_vm(auth: AuthState) -> ViewModel {
                     duration_secs: 9,
                     exit_code: 1,
                     skip_reason: None,
+                    ..CiJobStage::default()
                 }],
                 raw_log_lines: vec!["clippy error line".into()],
                 ..CiJobSummary::default()
@@ -2384,6 +2390,7 @@ fn multi_area_fixture_vm(auth: AuthState) -> ViewModel {
                 max_slots: 1,
                 thread_budget: 6,
                 hardware_target: "riscv64".into(),
+                ..SandboxProfileSummary::default()
             },
             SandboxProfileSummary {
                 profile_name: "sb-kernel-fast".into(),
@@ -2392,6 +2399,7 @@ fn multi_area_fixture_vm(auth: AuthState) -> ViewModel {
                 max_slots: 1,
                 thread_budget: 8,
                 hardware_target: "x86_64".into(),
+                ..SandboxProfileSummary::default()
             },
         ],
         cd_runs: vec![
@@ -2807,7 +2815,6 @@ fn observability_and_non_repo_subviews_omit_repo_selector() {
     }
     for sv in [
         SubView::Ci(CiSubView::Scorecards),
-        SubView::Ci(CiSubView::QueueLogs),
         SubView::Ci(CiSubView::WorkerNodes),
         SubView::Ci(CiSubView::SandboxProfiles),
         SubView::Repository(RepositorySubView::Packages),

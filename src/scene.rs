@@ -18,13 +18,14 @@ use mu_console_protocol::dto::{
     POLICY_OBS_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
 };
 use mu_console_protocol::{
-    AbDeploySubView, Area, AuthState, AuthStatus, CanaryBundleState, CdRunState, CdSubView,
-    CiJobSummary, CiSubView, ConsoleSkin, CrtFont, DashboardSubView, DeploymentGate,
-    DialogModel as ProtoDialogModel, GateOutcome, LogSeverity, ModelRunnerSubView,
-    ObsLogWindowMeta, ObservabilitySubView, OtelLogEntry, PackageEcosystem, PlatformSubView,
-    PrState, ProblemCategory, RepoStatus, RepositorySubView, RiskConfirmAction, RoleActivationKind,
-    RoleLeaseView, SloProblem, Slot, SmartscapeLayer, StageState, StepUpRequirement, SubView,
-    SubsystemHealthEntry, SubsystemId, SubsystemStatus, TestState, UiError, ViewModel, Visibility,
+    format_job_id, AbDeploySubView, Area, AuthState, AuthStatus, CanaryBundleState, CdRunState,
+    CdSubView, CiJobSummary, CiQueueFilter, CiSubView, ConsoleSkin, CrtFont, DashboardSubView,
+    DeploymentGate, DialogModel as ProtoDialogModel, GateOutcome, LogSeverity, LogTone,
+    ModelRunnerSubView, ObsLogWindowMeta, ObservabilitySubView, OtelLogEntry, PackageEcosystem,
+    PlatformSubView, PrState, ProblemCategory, RepoStatus, RepositorySubView, RiskConfirmAction,
+    RoleActivationKind, RoleLeaseView, SloProblem, Slot, SmartscapeLayer, StageState,
+    StepUpRequirement, SubView, SubsystemHealthEntry, SubsystemId, SubsystemStatus, TestState,
+    UiError, ViewModel, Visibility,
 };
 use mu_console_theme::scene::{
     self as theme_scene, ActionControl, ApplicationSelector, ConsoleScene, GateChecklist, GateItem,
@@ -903,7 +904,7 @@ fn build_subview_tabs(state: &ConsoleState, auth: &AuthState) -> Vec<SubViewTab>
 fn build_repo_selector(state: &ConsoleState, auth: &AuthState) -> Option<RepoSelector> {
     if !matches!(
         state.route.subview,
-        SubView::Ci(CiSubView::Trainway) | SubView::Cd(_)
+        SubView::Ci(CiSubView::Trainway | CiSubView::QueueLogs) | SubView::Cd(_)
     ) || (!router::effective_has_policy(auth, "ci:repos.public.read")
         && !router::effective_has_policy(auth, "ci:repos.private.read"))
     {
@@ -1740,7 +1741,8 @@ fn append_fleet_attention_rows(state: &ConsoleState, rows: &mut Vec<TableRow>) {
                 },
             ],
             row_action: Some(
-                ActionControl::new("nav-ci:nodes", "Inspect", "nav-ci:nodes").with_area(ci_slug),
+                ActionControl::new("nav-subview:ci:nodes", "Inspect", "nav-subview:ci:nodes")
+                    .with_area(ci_slug),
             ),
         });
     }
@@ -2036,17 +2038,36 @@ fn build_ci_scorecards(
             .filter(|j| j.repo == r.id && !j.queue_state.eq_ignore_ascii_case("failed"))
             .count();
         let is_selected = active_repo == Some(&r.id);
+        let samples: Vec<f64> = if !r.history_scores.is_empty() {
+            r.history_scores.iter().map(|&s| f64::from(s)).collect()
+        } else {
+            vec![f64::from(r.score)]
+        };
+        let mut delta_parts = vec![
+            format!("cov {:.1}%", f64::from(r.coverage_bp) / 100.0),
+            format!("{pass_jobs} ok"),
+        ];
+        if r.tests_total > 0 {
+            delta_parts.push(format!("{}/{} tests", r.tests_passed, r.tests_total));
+        }
+        if r.clippy_warnings > 0 {
+            delta_parts.push(format!("{} warn", r.clippy_warnings));
+        }
+        if r.advisories_count > 0 {
+            delta_parts.push(format!("{} adv", r.advisories_count));
+        }
         sec = sec.with_component(SceneComponent::SparklineCard(SparklineCard {
             id: format!("ci-scorecard:{idx}"),
             title: format!("{}/{}", r.id.owner, r.id.repo),
-            metric_value: format!("{}%", r.score),
+            metric_value: if r.letter_grade.is_empty() {
+                format!("{}%", r.score)
+            } else {
+                format!("{}% ({})", r.score, r.letter_grade)
+            },
             unit: None,
-            delta_label: Some(format!(
-                "cov {:.1}% · {pass_jobs} ok",
-                f64::from(r.coverage_bp) / 100.0
-            )),
+            delta_label: Some(delta_parts.join(" · ")),
             tone,
-            samples: vec![60.0, 75.0, 82.0, f64::from(r.score)],
+            samples,
             range_label: Some(r.default_branch.clone()),
             action: Some(
                 ActionControl::new(
@@ -2606,6 +2627,7 @@ fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut Console
     }
 
     let controls = if let Some(job) = sel_job.as_ref() {
+        let cancellable = !is_terminal_ci_state(&job.queue_state);
         vec![
             ActionControl::new(
                 format!("ci-job-resume:{}", job.job_id),
@@ -2620,6 +2642,13 @@ fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut Console
             )
             .disabled(!can_restart)
             .with_tone(SemanticTone::Warn),
+            ActionControl::new(
+                format!("ci-job-cancel:{}", job.job_id),
+                "Cancel",
+                format!("ci-job-cancel:{}", job.job_id),
+            )
+            .disabled(!can_restart || !cancellable)
+            .with_tone(SemanticTone::Fail),
         ]
     } else {
         vec![]
@@ -2654,7 +2683,7 @@ fn build_ci_trainway(state: &ConsoleState, auth: &AuthState, scene: &mut Console
 }
 
 fn build_ci_worker_nodes(state: &ConsoleState, auth: &AuthState, scene: &mut ConsoleScene) {
-    let rows: Vec<TableRow> = state
+    let nodes_owned: Vec<_> = state
         .client
         .view()
         .map(|v| {
@@ -2662,55 +2691,101 @@ fn build_ci_worker_nodes(state: &ConsoleState, auth: &AuthState, scene: &mut Con
                 .iter()
                 .filter(|n| {
                     let status = if n.online { "online" } else { "offline" };
-                    let hay = format!("{} {} {status}", n.id, n.arch);
+                    let hay = format!("{} {} {status} {}", n.id, n.arch, n.tags.join(" "));
                     service_filter_matches(&state.filter_query, &hay)
                 })
-                .map(|n| TableRow {
-                    id: format!("node-{}", n.id),
-                    tone: if n.online {
-                        SemanticTone::Pass
-                    } else {
-                        SemanticTone::Fail
-                    },
-                    cells: vec![
-                        TableCell {
-                            text: n.id.clone(),
-                            tone: SemanticTone::Info,
-                            signal: Some(if n.online {
-                                SignalGlyph::BlockPassed
-                            } else {
-                                SignalGlyph::BlockFailed
-                            }),
-                            mono: true,
-                            action: None,
-                        },
-                        TableCell {
-                            text: n.arch.clone(),
-                            tone: SemanticTone::Neutral,
-                            signal: None,
-                            mono: true,
-                            action: None,
-                        },
-                        TableCell {
-                            text: format!("{}/{}", n.active_slots, n.max_slots),
-                            tone: SemanticTone::Neutral,
-                            signal: None,
-                            mono: true,
-                            action: None,
-                        },
-                        TableCell {
-                            text: format!("{:.1}%", f64::from(n.cpu_load_bp) / 100.0),
-                            tone: SemanticTone::Neutral,
-                            signal: None,
-                            mono: true,
-                            action: None,
-                        },
-                    ],
-                    row_action: None,
-                })
+                .cloned()
                 .collect()
         })
         .unwrap_or_default();
+    let rows: Vec<TableRow> = nodes_owned
+        .iter()
+        .map(|n| {
+            let ram_str = if n.ram_total_mb > 0 {
+                format!(
+                    "{:.1}/{:.1}G",
+                    n.ram_used_mb as f64 / 1024.0,
+                    n.ram_total_mb as f64 / 1024.0
+                )
+            } else {
+                "—".into()
+            };
+            let flags = format!(
+                "{}{}",
+                if n.btrfs_enabled { "btrfs " } else { "" },
+                if n.exclusive_locked { "EXCL" } else { "open" }
+            );
+            TableRow {
+                id: format!("node-{}", n.id),
+                tone: if n.online {
+                    SemanticTone::Pass
+                } else {
+                    SemanticTone::Fail
+                },
+                cells: vec![
+                    TableCell {
+                        text: n.id.clone(),
+                        tone: SemanticTone::Info,
+                        signal: Some(if n.online {
+                            SignalGlyph::BlockPassed
+                        } else {
+                            SignalGlyph::BlockFailed
+                        }),
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: n.arch.clone(),
+                        tone: SemanticTone::Neutral,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: format!("{}/{}", n.active_slots, n.max_slots),
+                        tone: SemanticTone::Neutral,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: format!("{:.1}%", f64::from(n.cpu_load_bp) / 100.0),
+                        tone: SemanticTone::Neutral,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: ram_str,
+                        tone: SemanticTone::Neutral,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: flags,
+                        tone: if n.exclusive_locked {
+                            SemanticTone::Warn
+                        } else {
+                            SemanticTone::Pass
+                        },
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                ],
+                row_action: Some(ActionControl::new(
+                    format!("ci-node-select:{}", n.id),
+                    if state.selected_node_id.as_deref() == Some(n.id.as_str()) {
+                        "Close"
+                    } else {
+                        "Inspect"
+                    },
+                    format!("ci-node-select:{}", n.id),
+                )),
+            }
+        })
+        .collect();
     let mut sec = SceneSection::new("sec-ci-nodes", "ActionRunner Worker Nodes");
     if !auth.has_unredacted_read(POLICY_CI_UNREDACTED_READ) {
         sec = sec.with_component(SceneComponent::PlatformPanel(PlatformPanel {
@@ -2752,6 +2827,16 @@ fn build_ci_worker_nodes(state: &ConsoleState, auth: &AuthState, scene: &mut Con
                 label: "CPU".into(),
                 numeric: true,
             },
+            TableColumn {
+                key: "ram".into(),
+                label: "RAM".into(),
+                numeric: true,
+            },
+            TableColumn {
+                key: "flags".into(),
+                label: "Flags".into(),
+                numeric: false,
+            },
         ],
         rows,
         empty_message: Some(if state.filter_query.trim().is_empty() {
@@ -2761,86 +2846,229 @@ fn build_ci_worker_nodes(state: &ConsoleState, auth: &AuthState, scene: &mut Con
         }),
         pagination: None,
     }));
+    if let Some(sel_id) = state.selected_node_id.as_deref() {
+        if let Some(node) = nodes_owned.iter().find(|n| n.id == sel_id) {
+            let mut attrs = vec![
+                KeyValueEntry {
+                    key: "Last Seen".into(),
+                    value: format!("{}s ago", node.last_seen_secs_ago),
+                    detail: None,
+                    tone: if node.online {
+                        SemanticTone::Pass
+                    } else {
+                        SemanticTone::Fail
+                    },
+                    mono: true,
+                    action: None,
+                },
+                KeyValueEntry {
+                    key: "Tags".into(),
+                    value: if node.tags.is_empty() {
+                        "—".into()
+                    } else {
+                        node.tags.join(", ")
+                    },
+                    detail: None,
+                    tone: SemanticTone::Info,
+                    mono: true,
+                    action: None,
+                },
+                KeyValueEntry {
+                    key: "Toolchains".into(),
+                    value: if node.toolchains.is_empty() {
+                        "—".into()
+                    } else {
+                        node.toolchains.join(", ")
+                    },
+                    detail: None,
+                    tone: SemanticTone::Neutral,
+                    mono: true,
+                    action: None,
+                },
+            ];
+            if let Some(v) = state.client.view() {
+                let node_stages: Vec<String> = v
+                    .ci_jobs
+                    .iter()
+                    .flat_map(|j| j.stages.iter().map(move |st| (j, st)))
+                    .filter(|(_, st)| st.assigned_node.as_deref() == Some(sel_id))
+                    .take(8)
+                    .map(|(j, st)| {
+                        format!(
+                            "#{} {} ({})",
+                            format_job_id(j.job_id),
+                            st.name,
+                            st.state.label()
+                        )
+                    })
+                    .collect();
+                if !node_stages.is_empty() {
+                    attrs.push(KeyValueEntry {
+                        key: "Recent Stages".into(),
+                        value: node_stages.join(" · "),
+                        detail: None,
+                        tone: SemanticTone::Info,
+                        mono: true,
+                        action: None,
+                    });
+                }
+            }
+            sec = sec.with_component(SceneComponent::KeyValueList(KeyValueList {
+                id: "ci-node-detail".into(),
+                title: format!("Worker Detail: {}", node.id),
+                entries: attrs,
+            }));
+        }
+    }
     scene.sections.push(sec);
 }
 
 fn build_ci_sandboxes(state: &ConsoleState, scene: &mut ConsoleScene) {
-    let rows: Vec<TableRow> = state
+    let sandboxes: Vec<_> = state
         .client
         .view()
         .map(|v| {
             v.sandboxes
                 .iter()
                 .filter(|s| {
-                    let hay = format!("{} {}", s.profile_name, s.backend);
+                    let hay = format!("{} {} {}", s.profile_name, s.backend, s.tools.join(" "));
                     service_filter_matches(&state.filter_query, &hay)
                 })
-                .map(|s| TableRow {
-                    id: format!("sb-{}", s.profile_name),
-                    tone: SemanticTone::Info,
-                    cells: vec![
-                        TableCell {
-                            text: s.profile_name.clone(),
-                            tone: SemanticTone::Info,
-                            signal: None,
-                            mono: true,
-                            action: None,
-                        },
-                        TableCell {
-                            text: s.backend.clone(),
-                            tone: SemanticTone::Pass,
-                            signal: None,
-                            mono: true,
-                            action: None,
-                        },
-                        TableCell {
-                            text: format!(
-                                "slots={} pids={} threads={}",
-                                s.max_slots, s.max_pids, s.thread_budget
-                            ),
-                            tone: SemanticTone::Neutral,
-                            signal: None,
-                            mono: true,
-                            action: None,
-                        },
-                    ],
-                    row_action: None,
-                })
+                .cloned()
                 .collect()
         })
         .unwrap_or_default();
-    scene.sections.push(
-        SceneSection::new("sec-ci-sandboxes", "MuIsolation Sandbox Profiles").with_component(
-            SceneComponent::TableGrid(TableGrid {
-                id: "tbl-ci-sandboxes".into(),
-                title: "Configured Sandbox Ceilings".into(),
-                columns: vec![
-                    TableColumn {
-                        key: "profile".into(),
-                        label: "Profile".into(),
-                        numeric: false,
+    let rows: Vec<TableRow> = sandboxes
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| TableRow {
+            id: format!("sb-{}", s.profile_name),
+            tone: SemanticTone::Info,
+            cells: vec![
+                TableCell {
+                    text: s.profile_name.clone(),
+                    tone: SemanticTone::Info,
+                    signal: None,
+                    mono: true,
+                    action: None,
+                },
+                TableCell {
+                    text: s.backend.clone(),
+                    tone: SemanticTone::Pass,
+                    signal: None,
+                    mono: true,
+                    action: None,
+                },
+                TableCell {
+                    text: format!(
+                        "slots={} pids={} threads={} mem={}K",
+                        s.max_slots, s.max_pids, s.thread_budget, s.required_memlock_kb
+                    ),
+                    tone: SemanticTone::Neutral,
+                    signal: None,
+                    mono: true,
+                    action: None,
+                },
+                TableCell {
+                    text: if s.allow_network { "egress" } else { "offline" }.into(),
+                    tone: if s.allow_network {
+                        SemanticTone::Warn
+                    } else {
+                        SemanticTone::Pass
                     },
-                    TableColumn {
-                        key: "backend".into(),
-                        label: "Backend".into(),
-                        numeric: false,
+                    signal: None,
+                    mono: true,
+                    action: None,
+                },
+            ],
+            row_action: Some(ActionControl::new(
+                format!("flt-sandbox:{idx}"),
+                "Details",
+                format!("flt-sandbox:{idx}"),
+            )),
+        })
+        .collect();
+    let mut sec = SceneSection::new("sec-ci-sandboxes", "MuIsolation Sandbox Profiles")
+        .with_component(SceneComponent::TableGrid(TableGrid {
+            id: "tbl-ci-sandboxes".into(),
+            title: "Configured Sandbox Ceilings".into(),
+            columns: vec![
+                TableColumn {
+                    key: "profile".into(),
+                    label: "Profile".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "backend".into(),
+                    label: "Backend".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "limits".into(),
+                    label: "Limits".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "net".into(),
+                    label: "Network".into(),
+                    numeric: false,
+                },
+            ],
+            rows,
+            empty_message: Some(if state.filter_query.trim().is_empty() {
+                "No sandbox profiles available".into()
+            } else {
+                copy::NO_FILTER_MATCHES.into()
+            }),
+            pagination: None,
+        }));
+    if let Some(idx) = state.selected_sandbox_idx {
+        if let Some(sb) = sandboxes.get(idx) {
+            sec = sec.with_component(SceneComponent::KeyValueList(KeyValueList {
+                id: "ci-sandbox-detail".into(),
+                title: format!("Sandbox Profile: {}", sb.profile_name),
+                entries: vec![
+                    KeyValueEntry {
+                        key: "Hardware Target".into(),
+                        value: sb.hardware_target.clone(),
+                        detail: None,
+                        tone: SemanticTone::Info,
+                        mono: true,
+                        action: None,
                     },
-                    TableColumn {
-                        key: "limits".into(),
-                        label: "Limits".into(),
-                        numeric: false,
+                    KeyValueEntry {
+                        key: "Allowed Egress".into(),
+                        value: if sb.allowed_egress_hosts.is_empty() {
+                            if sb.allow_network {
+                                "any".into()
+                            } else {
+                                "none (offline)".into()
+                            }
+                        } else {
+                            sb.allowed_egress_hosts.join(", ")
+                        },
+                        detail: None,
+                        tone: SemanticTone::Neutral,
+                        mono: true,
+                        action: None,
+                    },
+                    KeyValueEntry {
+                        key: "Tools".into(),
+                        value: if sb.tools.is_empty() {
+                            "—".into()
+                        } else {
+                            sb.tools.join(", ")
+                        },
+                        detail: None,
+                        tone: SemanticTone::Pass,
+                        mono: true,
+                        action: None,
                     },
                 ],
-                rows,
-                empty_message: Some(if state.filter_query.trim().is_empty() {
-                    "No sandbox profiles available".into()
-                } else {
-                    copy::NO_FILTER_MATCHES.into()
-                }),
-                pagination: None,
-            }),
-        ),
-    );
+            }));
+        }
+    }
+    scene.sections.push(sec);
 }
 
 fn build_ci_queue_filter_bar(state: &ConsoleState) -> StatusMatrix {
@@ -2849,22 +3077,43 @@ fn build_ci_queue_filter_bar(state: &ConsoleState) -> StatusMatrix {
             "ci-qf-all",
             "ci-queue-filter:all",
             "All",
-            state.ci_queue_filter == 0,
+            state.ci_queue_filter == CiQueueFilter::All as u8,
             SemanticTone::Info,
         ),
         (
             "ci-qf-running",
             "ci-queue-filter:running",
             "Running",
-            state.ci_queue_filter == 1,
+            state.ci_queue_filter == CiQueueFilter::Running as u8,
             SemanticTone::Info,
+        ),
+        (
+            "ci-qf-queued",
+            "ci-queue-filter:queued",
+            "Queued",
+            state.ci_queue_filter == CiQueueFilter::Queued as u8,
+            SemanticTone::Warn,
+        ),
+        (
+            "ci-qf-passing",
+            "ci-queue-filter:passing",
+            "Passing",
+            state.ci_queue_filter == CiQueueFilter::Passing as u8,
+            SemanticTone::Pass,
         ),
         (
             "ci-qf-failed",
             "ci-queue-filter:failed",
             "Failed",
-            state.ci_queue_filter == 2,
+            state.ci_queue_filter == CiQueueFilter::Failed as u8,
             SemanticTone::Fail,
+        ),
+        (
+            "ci-qf-skipped",
+            "ci-queue-filter:skipped",
+            "Skipped",
+            state.ci_queue_filter == CiQueueFilter::Skipped as u8,
+            SemanticTone::Neutral,
         ),
     ]
     .into_iter()
@@ -2891,8 +3140,93 @@ fn build_ci_queue_filter_bar(state: &ConsoleState) -> StatusMatrix {
     }
 }
 
+fn build_ci_queue_kpis(state: &ConsoleState) -> Option<StatusMatrix> {
+    let v = state.client.view()?;
+    let st = &v.ci_queue_stats;
+    if st.total_jobs == 0 && v.ci_jobs.is_empty() {
+        return None;
+    }
+    let cells = vec![
+        MatrixCell {
+            id: "ci-kpi-depth".into(),
+            label: "QUEUE DEPTH".into(),
+            value: st.queue_depth.to_string(),
+            detail: Some(format!("{} queued", st.queued_jobs)),
+            tone: if st.queue_depth > 0 {
+                SemanticTone::Warn
+            } else {
+                SemanticTone::Pass
+            },
+            signal: None,
+            action: None,
+        },
+        MatrixCell {
+            id: "ci-kpi-active".into(),
+            label: "ACTIVE RUNNERS".into(),
+            value: format!("{}/{}", st.running_jobs, st.concurrency.max(1)),
+            detail: None,
+            tone: if st.running_jobs > 0 {
+                SemanticTone::Info
+            } else {
+                SemanticTone::Neutral
+            },
+            signal: None,
+            action: None,
+        },
+        MatrixCell {
+            id: "ci-kpi-pass".into(),
+            label: "PASSING".into(),
+            value: st.completed_jobs.to_string(),
+            detail: None,
+            tone: SemanticTone::Pass,
+            signal: None,
+            action: None,
+        },
+        MatrixCell {
+            id: "ci-kpi-fail".into(),
+            label: "FAILED".into(),
+            value: st.failed_jobs.to_string(),
+            detail: None,
+            tone: if st.failed_jobs > 0 {
+                SemanticTone::Fail
+            } else {
+                SemanticTone::Pass
+            },
+            signal: None,
+            action: None,
+        },
+        MatrixCell {
+            id: "ci-kpi-skip".into(),
+            label: "COALESCED".into(),
+            value: st
+                .skipped_jobs
+                .saturating_add(st.superseded_jobs)
+                .to_string(),
+            detail: Some(format!("{} superseded", st.superseded_jobs)),
+            tone: SemanticTone::Neutral,
+            signal: None,
+            action: None,
+        },
+        MatrixCell {
+            id: "ci-kpi-total".into(),
+            label: "TOTAL TRACKED".into(),
+            value: st.total_jobs.to_string(),
+            detail: None,
+            tone: SemanticTone::Info,
+            signal: None,
+            action: None,
+        },
+    ];
+    Some(StatusMatrix {
+        id: "ci-queue-kpi-strip".into(),
+        title: "Queue Telemetry Summary".into(),
+        cells,
+    })
+}
+
 fn build_ci_stage_checklist(
     job: &CiJobSummary,
+    state: &ConsoleState,
     auth: &AuthState,
     is_public_anon: bool,
 ) -> GateChecklist {
@@ -2900,23 +3234,47 @@ fn build_ci_stage_checklist(
     let checklist_items: Vec<GateItem> = job
         .stages
         .iter()
-        .map(|st| {
+        .enumerate()
+        .map(|(idx, st)| {
             let reason_text = st.skip_reason.as_ref().map(copy::skip_reason_label);
+            let is_selected = state.selected_stage_idx == Some(idx);
             let detail = if can_view_nodes {
-                let base = format!(
-                    "{} · {}t · {}s",
-                    st.assigned_node.as_deref().unwrap_or("unassigned"),
-                    st.threads,
-                    st.duration_secs
-                );
-                Some(match reason_text {
-                    Some(r) => format!("{base} · {r}"),
-                    None => base,
-                })
+                let mut parts = vec![
+                    format!("W{}", st.wave),
+                    st.assigned_node
+                        .as_deref()
+                        .unwrap_or("unassigned")
+                        .to_owned(),
+                    format!("{}t", st.threads),
+                    format!("{}s", st.duration_secs),
+                ];
+                if st.exclusive {
+                    parts.push("EXCLUSIVE".into());
+                }
+                if let Some(pid) = st.pid {
+                    parts.push(format!("pid={pid}"));
+                }
+                if let Some(ref tc) = st.toolchain {
+                    parts.push(tc.clone());
+                }
+                if !st.depends_on.is_empty() {
+                    parts.push(format!("deps:{}", st.depends_on.join(",")));
+                }
+                if let Some(r) = reason_text {
+                    parts.push(r);
+                }
+                if let Some(ref err) = st.error {
+                    parts.push(err.clone());
+                }
+                Some(parts.join(" · "))
             } else {
                 // Never leak internal node IDs or thread counts without `ci:nodes.read` (#50).
-                reason_text
-                    .or_else(|| Some(format!("{}s · exit {}", st.duration_secs, st.exit_code)))
+                reason_text.or_else(|| {
+                    Some(format!(
+                        "W{} · {}s · exit {}",
+                        st.wave, st.duration_secs, st.exit_code
+                    ))
+                })
             };
             GateItem {
                 id: format!("ci-stage-{}", st.id),
@@ -2926,7 +3284,18 @@ fn build_ci_stage_checklist(
                 signal: stage_state_signal(st.state),
                 tone: stage_state_tone(st.state),
                 required: true,
-                action: None,
+                action: Some(
+                    ActionControl::new(
+                        format!("ci-stage-select:{idx}"),
+                        if is_selected {
+                            "All Logs"
+                        } else {
+                            "Filter Logs"
+                        },
+                        format!("ci-stage-select:{idx}"),
+                    )
+                    .with_pressed(is_selected),
+                ),
             }
         })
         .collect();
@@ -2953,6 +3322,7 @@ fn build_ci_stage_checklist(
     if !is_public_anon {
         let can_resume = auth.has_policy("ci:jobs.resume");
         let can_restart = auth.has_policy("ci:jobs.restart");
+        let cancellable = !is_terminal_ci_state(&job.queue_state);
         actions.push(
             ActionControl::new(
                 format!("ci-job-resume:{}", job.job_id),
@@ -2970,13 +3340,24 @@ fn build_ci_stage_checklist(
             .disabled(!can_restart)
             .with_tone(SemanticTone::Warn),
         );
+        actions.push(
+            ActionControl::new(
+                format!("ci-job-cancel:{}", job.job_id),
+                "Cancel",
+                format!("ci-job-cancel:{}", job.job_id),
+            )
+            .disabled(!can_restart || !cancellable)
+            .with_tone(SemanticTone::Fail),
+        );
     }
 
     GateChecklist {
         id: format!("ci-job-checklist-{}", job.job_id),
         title: format!(
             "Job #{} Stage Checklist ({}/{})",
-            job.job_id, job.repo.owner, job.repo.repo
+            format_job_id(job.job_id),
+            job.repo.owner,
+            job.repo.repo
         ),
         environment: Some(job.ref_name.clone()),
         overall_tone: job_tone(job),
@@ -3021,41 +3402,77 @@ fn build_ci_log_component(
     let can_view_logs = auth.status == AuthStatus::Active
         && (auth.has_policy("ci:jobs.logs.read") || auth.has_policy("obs:logs.read"));
     if can_view_logs {
+        let stage_filter = state
+            .selected_stage_idx
+            .and_then(|idx| job.stages.get(idx))
+            .map(|st| (st.id.as_str(), st.name.as_str()));
         let filtered: Vec<(usize, &String)> = job
             .raw_log_lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| service_filter_matches(&state.filter_query, line))
-            .collect();
-        let use_lines: Vec<(usize, &String)> =
-            if !state.filter_query.trim().is_empty() && !filtered.is_empty() {
-                filtered
-            } else {
-                job.raw_log_lines.iter().enumerate().collect()
-            };
-        let entries: Vec<LogEntry> = use_lines
-            .into_iter()
-            .map(|(i, line)| LogEntry {
-                line_no: u32::try_from(i + 1).ok(),
-                timestamp: None,
-                level: SemanticTone::Neutral,
-                signal: None,
-                text: line.clone(),
-                trace_id: None,
-                anchor_key: None,
-                action: None,
+            .filter(|(_, line)| {
+                let stage_ok = stage_filter.is_none_or(|(id, name)| {
+                    let low = line.to_ascii_lowercase();
+                    low.contains(&id.to_ascii_lowercase())
+                        || low.contains(&name.to_ascii_lowercase())
+                });
+                stage_ok && service_filter_matches(&state.filter_query, line)
             })
             .collect();
-        let mut controls = vec![ActionControl::new(
-            "ci-log-follow-toggle",
-            if state.follow_log {
-                "Follow: On"
-            } else {
-                "Follow: Off"
-            },
-            "ci-log-follow-toggle",
-        )
-        .with_pressed(state.follow_log)];
+        let use_lines: Vec<(usize, &String)> = if (!state.filter_query.trim().is_empty()
+            || stage_filter.is_some())
+            && !filtered.is_empty()
+        {
+            filtered
+        } else {
+            job.raw_log_lines.iter().enumerate().collect()
+        };
+        let entries: Vec<LogEntry> = use_lines
+            .into_iter()
+            .map(|(i, line)| {
+                let level = match job.raw_log_tones.get(i).copied().unwrap_or_default() {
+                    LogTone::Error => SemanticTone::Fail,
+                    LogTone::Warn => SemanticTone::Warn,
+                    LogTone::Success => SemanticTone::Pass,
+                    LogTone::Info | LogTone::Accent => SemanticTone::Info,
+                    LogTone::Muted | LogTone::Default => SemanticTone::Neutral,
+                };
+                LogEntry {
+                    line_no: u32::try_from(i + 1).ok(),
+                    timestamp: None,
+                    level,
+                    signal: None,
+                    text: line.clone(),
+                    trace_id: None,
+                    anchor_key: None,
+                    action: None,
+                }
+            })
+            .collect();
+        let live_paused = state.client.view().is_some_and(|v| v.live_paused);
+        let mut controls = vec![
+            ActionControl::new(
+                "ci-log-follow-toggle",
+                if state.follow_log {
+                    "Follow: On"
+                } else {
+                    "Follow: Off"
+                },
+                "ci-log-follow-toggle",
+            )
+            .with_pressed(state.follow_log),
+            ActionControl::new(
+                "hdr-live-toggle",
+                if live_paused {
+                    "Live: PAUSED"
+                } else {
+                    "Live: ON"
+                },
+                "hdr-live-toggle",
+            )
+            .with_pressed(!live_paused),
+            ActionControl::new("hdr-refresh", "Refresh", "hdr-refresh"),
+        ];
         if !auth.has_unredacted_read(POLICY_CI_UNREDACTED_READ) {
             controls.push(redacted_mode_control(
                 auth,
@@ -3063,9 +3480,19 @@ fn build_ci_log_component(
                 POLICY_CI_UNREDACTED_READ,
             ));
         }
+        let title = if job.total_log_lines as usize > job.raw_log_lines.len() {
+            format!(
+                "Job #{} Build Output (tail {}/{})",
+                format_job_id(job.job_id),
+                job.raw_log_lines.len(),
+                job.total_log_lines
+            )
+        } else {
+            format!("Job #{} Build Output", format_job_id(job.job_id))
+        };
         return Some(SceneComponent::LogViewer(LogViewer {
             id: "ci-job-raw-logs".into(),
-            title: format!("Job #{} Build Output", job.job_id),
+            title,
             font_alias: Some("MuCRT".into()),
             wrap: true,
             stream_id: Some(format!("ci-{}", job.job_id)),
@@ -3097,12 +3524,41 @@ fn build_ci_log_component(
 
 fn ci_queue_job_row(j: &CiJobSummary) -> TableRow {
     let tone = job_tone(j);
+    let sha_short: String = j.commit_sha.chars().take(7).collect();
+    let trigger = if !j.sender.is_empty() {
+        format!("@{} · {sha_short}", j.sender)
+    } else if !sha_short.is_empty() {
+        sha_short
+    } else {
+        "—".into()
+    };
+    let status_lbl = if j.queue_position > 0 && j.queue_state.eq_ignore_ascii_case("queued") {
+        format!("{} (#{})", j.queue_state, j.queue_position)
+    } else {
+        j.queue_state.clone()
+    };
+    let metrics_lbl = if j.quality_score > 0 || j.coverage_bp > 0 {
+        format!(
+            "{}% / {:.1}%",
+            j.quality_score,
+            f64::from(j.coverage_bp) / 100.0
+        )
+    } else {
+        "—".into()
+    };
+    let dur_lbl = if j.elapsed_secs > 0 {
+        format!("{}s", j.elapsed_secs)
+    } else if j.wait_secs > 0 {
+        format!("wait {}s", j.wait_secs)
+    } else {
+        "—".into()
+    };
     TableRow {
         id: format!("ci-job-{}", j.job_id),
         tone,
         cells: vec![
             TableCell {
-                text: format!("#{}", j.job_id),
+                text: format!("#{}", format_job_id(j.job_id)),
                 tone,
                 signal: Some(tone_signal(tone)),
                 mono: true,
@@ -3123,7 +3579,28 @@ fn ci_queue_job_row(j: &CiJobSummary) -> TableRow {
                 action: None,
             },
             TableCell {
-                text: j.queue_state.clone(),
+                text: trigger,
+                tone: SemanticTone::Neutral,
+                signal: None,
+                mono: true,
+                action: None,
+            },
+            TableCell {
+                text: metrics_lbl,
+                tone: SemanticTone::Neutral,
+                signal: None,
+                mono: true,
+                action: None,
+            },
+            TableCell {
+                text: dur_lbl,
+                tone: SemanticTone::Neutral,
+                signal: None,
+                mono: true,
+                action: None,
+            },
+            TableCell {
+                text: status_lbl,
                 tone,
                 signal: None,
                 mono: false,
@@ -3147,10 +3624,16 @@ fn build_ci_queue_logs(
     let jobs: Vec<CiJobSummary> = state
         .visible_ci_jobs()
         .into_iter()
-        .filter(|j| match state.ci_queue_filter {
-            1 => !is_terminal_ci_state(&j.queue_state),
-            2 => j.queue_state.trim().eq_ignore_ascii_case("failed"),
-            _ => true,
+        .filter(|j| {
+            let st = j.queue_state.trim().to_ascii_lowercase();
+            match state.ci_queue_filter {
+                x if x == CiQueueFilter::Running as u8 => st == "active" || st == "running",
+                x if x == CiQueueFilter::Queued as u8 => st == "queued" || st == "pending",
+                x if x == CiQueueFilter::Passing as u8 => st == "passed" || st == "completed",
+                x if x == CiQueueFilter::Failed as u8 => st == "failed",
+                x if x == CiQueueFilter::Skipped as u8 => st == "skipped" || st == "cancelled",
+                _ => true,
+            }
         })
         .collect();
     let job_rows: Vec<TableRow> = jobs.iter().map(ci_queue_job_row).collect();
@@ -3175,47 +3658,69 @@ fn build_ci_queue_logs(
         } else {
             "CI Queue & Job Steps"
         },
-    )
-    .with_component(SceneComponent::StatusMatrix(build_ci_queue_filter_bar(
-        state,
-    )))
-    .with_component(SceneComponent::TableGrid(TableGrid {
-        id: "ci-queue-table".into(),
-        title: table_title.into(),
-        columns: vec![
-            TableColumn {
-                key: "job".into(),
-                label: "Job".into(),
-                numeric: true,
-            },
-            TableColumn {
-                key: "repo".into(),
-                label: "Repository".into(),
-                numeric: false,
-            },
-            TableColumn {
-                key: "ref".into(),
-                label: "Branch".into(),
-                numeric: false,
-            },
-            TableColumn {
-                key: "status".into(),
-                label: "Status".into(),
-                numeric: false,
-            },
-        ],
-        rows: job_rows,
-        empty_message: Some(if filter_active {
-            copy::NO_FILTER_MATCHES.into()
-        } else {
-            "No matching CI jobs".into()
-        }),
-        pagination: None,
-    }));
+    );
+    if !is_public_anon {
+        if let Some(kpis) = build_ci_queue_kpis(state) {
+            section = section.with_component(SceneComponent::StatusMatrix(kpis));
+        }
+    }
+    section = section
+        .with_component(SceneComponent::StatusMatrix(build_ci_queue_filter_bar(
+            state,
+        )))
+        .with_component(SceneComponent::TableGrid(TableGrid {
+            id: "ci-queue-table".into(),
+            title: table_title.into(),
+            columns: vec![
+                TableColumn {
+                    key: "job".into(),
+                    label: "Job".into(),
+                    numeric: true,
+                },
+                TableColumn {
+                    key: "repo".into(),
+                    label: "Repository".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "ref".into(),
+                    label: "Branch".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "trigger".into(),
+                    label: "Trigger / SHA".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "score".into(),
+                    label: "Score / Cov".into(),
+                    numeric: true,
+                },
+                TableColumn {
+                    key: "dur".into(),
+                    label: "Duration".into(),
+                    numeric: true,
+                },
+                TableColumn {
+                    key: "status".into(),
+                    label: "Status".into(),
+                    numeric: false,
+                },
+            ],
+            rows: job_rows,
+            empty_message: Some(if filter_active {
+                copy::NO_FILTER_MATCHES.into()
+            } else {
+                "No matching CI jobs".into()
+            }),
+            pagination: None,
+        }));
 
     if let Some(job) = sel {
         section = section.with_component(SceneComponent::GateChecklist(build_ci_stage_checklist(
             &job,
+            state,
             auth,
             is_public_anon,
         )));
@@ -3519,7 +4024,8 @@ fn build_ab_gate_section(state: &ConsoleState, auth: &AuthState) -> SceneSection
         } else {
             g.tests
                 .iter()
-                .filter(|t| {
+                .enumerate()
+                .filter(|(_, t)| {
                     let hay = format!(
                         "{} {:?} {} {} {}",
                         t.name,
@@ -3530,7 +4036,7 @@ fn build_ab_gate_section(state: &ConsoleState, auth: &AuthState) -> SceneSection
                     );
                     service_filter_matches(&state.filter_query, &hay)
                 })
-                .map(|t| GateItem {
+                .map(|(idx, t)| GateItem {
                     id: format!("gate-test-{}", t.name),
                     label: t.name.clone(),
                     status_label: format!("{:?}", t.state),
@@ -3548,7 +4054,18 @@ fn build_ab_gate_section(state: &ConsoleState, auth: &AuthState) -> SceneSection
                         TestState::Pending => SemanticTone::Neutral,
                     },
                     required: t.critical,
-                    action: None,
+                    action: Some(
+                        ActionControl::new(
+                            format!("ab-gate-test-select:{idx}"),
+                            if state.selected_test_idx == idx {
+                                "Selected"
+                            } else {
+                                "Inspect Log"
+                            },
+                            format!("ab-gate-test-select:{idx}"),
+                        )
+                        .with_pressed(state.selected_test_idx == idx),
+                    ),
                 })
                 .collect()
         }
@@ -3583,15 +4100,17 @@ fn build_ab_slots_section(state: &ConsoleState, auth: &AuthState) -> SceneSectio
     let can_rollback = auth.has_policy("ab:rollback");
     let gate = active_ab_gate(state);
     let cells = if let Some(g) = gate {
-        let val_a = if g.restore_slot == Slot::A {
+        let a_is_restore = g.restore_slot == Slot::A;
+        let b_is_restore = g.restore_slot == Slot::B;
+        let val_a = if a_is_restore {
             "Active / Restore"
         } else {
-            "Staged"
+            "Staged Candidate"
         };
-        let val_b = if g.staged_slot == Slot::B {
-            "Candidate"
+        let val_b = if b_is_restore {
+            "Active / Restore"
         } else {
-            "Standby"
+            "Staged Candidate"
         };
         let mut candidates = vec![
             MatrixCell {
@@ -3599,34 +4118,50 @@ fn build_ab_slots_section(state: &ConsoleState, auth: &AuthState) -> SceneSectio
                 label: "@a".into(),
                 value: val_a.into(),
                 detail: Some(g.artifact_digest.clone()),
-                signal: Some(SignalGlyph::BlockPassed),
-                tone: SemanticTone::Pass,
-                action: Some(
+                signal: Some(if a_is_restore {
+                    SignalGlyph::BlockPassed
+                } else {
+                    SignalGlyph::BlockPending
+                }),
+                tone: if a_is_restore {
+                    SemanticTone::Pass
+                } else {
+                    SemanticTone::Info
+                },
+                action: a_is_restore.then(|| {
                     ActionControl::new(
                         format!("ab-rollback:{}", g.deployment_id),
                         "Rollback to @a",
                         format!("ab-rollback:{}", g.deployment_id),
                     )
                     .disabled(!can_rollback)
-                    .with_tone(SemanticTone::Fail),
-                ),
+                    .with_tone(SemanticTone::Fail)
+                }),
             },
             MatrixCell {
                 id: "ab-slot-b".into(),
                 label: "@b".into(),
                 value: val_b.into(),
                 detail: Some(g.target_node.clone()),
-                signal: Some(SignalGlyph::BlockPending),
-                tone: SemanticTone::Info,
-                action: Some(
+                signal: Some(if b_is_restore {
+                    SignalGlyph::BlockPassed
+                } else {
+                    SignalGlyph::BlockPending
+                }),
+                tone: if b_is_restore {
+                    SemanticTone::Pass
+                } else {
+                    SemanticTone::Info
+                },
+                action: b_is_restore.then(|| {
                     ActionControl::new(
-                        format!("ab-rollback-b:{}", g.deployment_id),
+                        format!("ab-rollback:{}", g.deployment_id),
                         "Rollback to @b",
                         format!("ab-rollback:{}", g.deployment_id),
                     )
                     .disabled(!can_rollback)
-                    .with_tone(SemanticTone::Fail),
-                ),
+                    .with_tone(SemanticTone::Fail)
+                }),
             },
         ];
         candidates.retain(|cell| {
@@ -4186,6 +4721,53 @@ fn build_repo_cas_kv(state: &ConsoleState) -> KeyValueList {
             mono: true,
             action: None,
         },
+        KeyValueEntry {
+            key: "Dedup Bytes".into(),
+            value: cas.map_or(0, |c| c.dedup_bytes).to_string(),
+            detail: None,
+            tone: SemanticTone::Info,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Raw Bytes".into(),
+            value: cas.map_or(0, |c| c.raw_bytes).to_string(),
+            detail: None,
+            tone: SemanticTone::Neutral,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Dedup Ratio".into(),
+            value: format!(
+                "{:.2}x",
+                f64::from(cas.map_or(0, |c| c.dedup_ratio_bp)) / 100.0
+            ),
+            detail: None,
+            tone: SemanticTone::Pass,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "GC Watermark".into(),
+            value: format!("{}%", cas.map_or(0, |c| c.gc_watermark_pct)),
+            detail: None,
+            tone: if cas.is_some_and(|c| c.gc_watermark_pct >= 85) {
+                SemanticTone::Warn
+            } else {
+                SemanticTone::Neutral
+            },
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Last Scrub (epoch ms)".into(),
+            value: cas.map_or(0, |c| c.last_scrub_epoch_ms).to_string(),
+            detail: None,
+            tone: SemanticTone::Neutral,
+            mono: true,
+            action: None,
+        },
     ];
     retain_matching_kv(&mut entries, &state.filter_query);
     KeyValueList {
@@ -4261,16 +4843,27 @@ fn build_observe_sections(
             build_obs_logs_viewer(state, auth, skin),
         )),
         ObservabilitySubView::PurePath => {
-            sec.with_component(SceneComponent::TableGrid(build_obs_purepath_table(state)))
+            let mut s =
+                sec.with_component(SceneComponent::TableGrid(build_obs_purepath_table(state)));
+            if let Some(waterfall) = build_obs_purepath_spans_table(state) {
+                s = s.with_component(SceneComponent::TableGrid(waterfall));
+            }
+            s
         }
         ObservabilitySubView::ProblemsSlos => {
             sec.with_component(SceneComponent::TableGrid(build_obs_problems_table(state)))
         }
-        ObservabilitySubView::Smartscape => sec
-            .with_component(SceneComponent::StatusMatrix(
-                build_obs_smartscape_filter_bar(state),
-            ))
-            .with_component(SceneComponent::TableGrid(build_obs_smartscape_table(state))),
+        ObservabilitySubView::Smartscape => {
+            let mut s = sec
+                .with_component(SceneComponent::StatusMatrix(
+                    build_obs_smartscape_filter_bar(state),
+                ))
+                .with_component(SceneComponent::TableGrid(build_obs_smartscape_table(state)));
+            if let Some(edges) = build_obs_smartscape_edges_table(state) {
+                s = s.with_component(SceneComponent::TableGrid(edges));
+            }
+            s
+        }
         ObservabilitySubView::DataStore => {
             sec.with_component(SceneComponent::KeyValueList(build_obs_datastore_kv(state)))
         }
@@ -4288,6 +4881,40 @@ fn build_observe_sections(
 }
 
 fn build_obs_metrics_components(state: &ConsoleState, mut sec: SceneSection) -> SceneSection {
+    let active_win = state
+        .client
+        .view()
+        .map(|v| v.metrics_window.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1h");
+    let win_cells = ["5m", "1h", "24h"]
+        .into_iter()
+        .map(|w| MatrixCell {
+            id: format!("obs-mwin-{w}"),
+            label: "Window".into(),
+            value: w.into(),
+            detail: None,
+            tone: if active_win == w {
+                SemanticTone::Info
+            } else {
+                SemanticTone::Neutral
+            },
+            signal: None,
+            action: Some(
+                ActionControl::new(
+                    format!("obs-metrics-window:{w}"),
+                    w,
+                    format!("obs-metrics-window:{w}"),
+                )
+                .with_selected(active_win == w),
+            ),
+        })
+        .collect();
+    sec = sec.with_component(SceneComponent::StatusMatrix(StatusMatrix {
+        id: "obs-metrics-window-bar".into(),
+        title: "Metrics Time Window".into(),
+        cells: win_cells,
+    }));
     let selected_svc = state.obs_service_filter.as_deref();
     let mut added = 0_usize;
     if let Some(v) = state.client.view() {
@@ -4647,7 +5274,15 @@ fn build_obs_purepath_table(state: &ConsoleState) -> TableGrid {
                             action: None,
                         },
                     ],
-                    row_action: None,
+                    row_action: Some(ActionControl::new(
+                        format!("obs-trace-select:{}", t.trace_id),
+                        if state.selected_trace_id.as_deref() == Some(t.trace_id.as_str()) {
+                            "Selected"
+                        } else {
+                            "Spans"
+                        },
+                        format!("obs-trace-select:{}", t.trace_id),
+                    )),
                 })
                 .collect()
         })
@@ -4683,6 +5318,143 @@ fn build_obs_purepath_table(state: &ConsoleState) -> TableGrid {
     }
 }
 
+fn build_obs_purepath_spans_table(state: &ConsoleState) -> Option<TableGrid> {
+    let v = state.client.view()?;
+    let trace = state
+        .selected_trace_id
+        .as_deref()
+        .and_then(|tid| v.observe.traces.iter().find(|t| t.trace_id == tid))
+        .or_else(|| v.observe.traces.iter().find(|t| !t.spans.is_empty()))?;
+    if trace.spans.is_empty() {
+        return None;
+    }
+    let total_us = trace
+        .spans
+        .iter()
+        .map(|s| s.start_offset_us.saturating_add(s.duration_us))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let rows = trace
+        .spans
+        .iter()
+        .map(|sp| {
+            let start_pct = (sp.start_offset_us.saturating_mul(100)) / total_us;
+            let dur_pct = ((sp.duration_us.saturating_mul(100)) / total_us).max(1);
+            let tone = if sp.error {
+                SemanticTone::Fail
+            } else if sp.critical_path {
+                SemanticTone::Warn
+            } else {
+                SemanticTone::Info
+            };
+            TableRow {
+                id: format!("span-{}", sp.span_id),
+                tone,
+                cells: vec![
+                    TableCell {
+                        text: format!(
+                            "{}{}",
+                            if sp.parent_span_id.is_some() {
+                                "└ "
+                            } else {
+                                ""
+                            },
+                            sp.service
+                        ),
+                        tone: SemanticTone::Info,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: sp.operation.clone(),
+                        tone,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: format!(
+                            "+{}% · {:.2}ms ({dur_pct}%)",
+                            start_pct,
+                            sp.duration_us as f64 / 1000.0
+                        ),
+                        tone: SemanticTone::Neutral,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: if sp.hardware_class.is_empty() {
+                            "—".into()
+                        } else {
+                            sp.hardware_class.clone()
+                        },
+                        tone: SemanticTone::Neutral,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: if sp.error {
+                            "ERROR"
+                        } else if sp.critical_path {
+                            "CRIT"
+                        } else {
+                            "OK"
+                        }
+                        .into(),
+                        tone,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                ],
+                row_action: None,
+            }
+        })
+        .collect();
+    Some(TableGrid {
+        id: "obs-trace-spans-table".into(),
+        title: format!(
+            "Span Waterfall: {} ({} spans)",
+            trace.trace_id,
+            trace.spans.len()
+        ),
+        columns: vec![
+            TableColumn {
+                key: "svc".into(),
+                label: "Service".into(),
+                numeric: false,
+            },
+            TableColumn {
+                key: "op".into(),
+                label: "Operation".into(),
+                numeric: false,
+            },
+            TableColumn {
+                key: "time".into(),
+                label: "Offset / Dur".into(),
+                numeric: true,
+            },
+            TableColumn {
+                key: "hw".into(),
+                label: "HW".into(),
+                numeric: false,
+            },
+            TableColumn {
+                key: "state".into(),
+                label: "State".into(),
+                numeric: false,
+            },
+        ],
+        rows,
+        empty_message: None,
+        pagination: None,
+    })
+}
+
 fn build_obs_problems_table(state: &ConsoleState) -> TableGrid {
     let selected_svc = state.obs_service_filter.as_deref();
     let rows: Vec<TableRow> = state
@@ -4705,31 +5477,78 @@ fn build_obs_problems_table(state: &ConsoleState) -> TableGrid {
                         return false;
                     }
                     let hay = format!(
-                        "{} {} {} {}",
-                        p.problem_id, p.title, p.impacted_entity, p.severity
+                        "{} {} {} {} {}",
+                        p.problem_id,
+                        p.title,
+                        p.impacted_entity,
+                        p.severity,
+                        p.causal_chain.join(" ")
                     );
                     service_filter_matches(&state.filter_query, &hay)
                 })
-                .map(|p| TableRow {
-                    id: format!("prob-{}", p.problem_id),
-                    tone: SemanticTone::Fail,
-                    cells: vec![
-                        TableCell {
-                            text: p.title.clone(),
-                            tone: SemanticTone::Warn,
-                            signal: None,
-                            mono: false,
-                            action: None,
-                        },
-                        TableCell {
-                            text: p.impacted_entity.clone(),
-                            tone: SemanticTone::Info,
-                            signal: None,
-                            mono: true,
-                            action: None,
-                        },
-                    ],
-                    row_action: None,
+                .map(|p| {
+                    let trace_action = (!p.root_cause_trace_id.is_empty()).then(|| {
+                        ActionControl::new(
+                            format!("obs-prob-trace:{}", p.problem_id),
+                            "TRACE ↗",
+                            format!("obs-prob-trace:{}", p.problem_id),
+                        )
+                        .with_attr("data-trace-id", &p.root_cause_trace_id)
+                        .with_tone(SemanticTone::Info)
+                    });
+                    let detail = if !p.causal_chain.is_empty() {
+                        p.causal_chain.join(" → ")
+                    } else if let Some(ref msg) = p.root_cause_error_message {
+                        msg.clone()
+                    } else {
+                        "—".into()
+                    };
+                    TableRow {
+                        id: format!("prob-{}", p.problem_id),
+                        tone: SemanticTone::Fail,
+                        cells: vec![
+                            TableCell {
+                                text: p.title.clone(),
+                                tone: SemanticTone::Warn,
+                                signal: None,
+                                mono: false,
+                                action: None,
+                            },
+                            TableCell {
+                                text: p.severity.clone(),
+                                tone: SemanticTone::Fail,
+                                signal: None,
+                                mono: true,
+                                action: None,
+                            },
+                            TableCell {
+                                text: format!(
+                                    "{:.1}x ({}%)",
+                                    f64::from(p.burn_rate_bp) / 100.0,
+                                    p.confidence_score
+                                ),
+                                tone: SemanticTone::Warn,
+                                signal: None,
+                                mono: true,
+                                action: None,
+                            },
+                            TableCell {
+                                text: p.impacted_entity.clone(),
+                                tone: SemanticTone::Info,
+                                signal: None,
+                                mono: true,
+                                action: None,
+                            },
+                            TableCell {
+                                text: detail,
+                                tone: SemanticTone::Neutral,
+                                signal: None,
+                                mono: false,
+                                action: None,
+                            },
+                        ],
+                        row_action: trace_action,
+                    }
                 })
                 .collect()
         })
@@ -4745,8 +5564,23 @@ fn build_obs_problems_table(state: &ConsoleState) -> TableGrid {
                 numeric: false,
             },
             TableColumn {
+                key: "sev".into(),
+                label: "Severity".into(),
+                numeric: false,
+            },
+            TableColumn {
+                key: "burn".into(),
+                label: "Burn / Conf".into(),
+                numeric: true,
+            },
+            TableColumn {
                 key: "entity".into(),
                 label: "Impacted Entity".into(),
+                numeric: false,
+            },
+            TableColumn {
+                key: "rca".into(),
+                label: "Causal Chain / Detail".into(),
                 numeric: false,
             },
         ],
@@ -4809,6 +5643,24 @@ fn build_obs_smartscape_table(state: &ConsoleState) -> TableGrid {
                             mono: true,
                             action: None,
                         },
+                        TableCell {
+                            text: format!("{:.1} rps", f64::from(n.req_per_sec_bp) / 100.0),
+                            tone: SemanticTone::Neutral,
+                            signal: None,
+                            mono: true,
+                            action: None,
+                        },
+                        TableCell {
+                            text: format!("{:.2}%", f64::from(n.error_rate_bp) / 100.0),
+                            tone: if n.error_rate_bp > 100 {
+                                SemanticTone::Fail
+                            } else {
+                                SemanticTone::Pass
+                            },
+                            signal: None,
+                            mono: true,
+                            action: None,
+                        },
                     ],
                     row_action: None,
                 })
@@ -4837,6 +5689,16 @@ fn build_obs_smartscape_table(state: &ConsoleState) -> TableGrid {
                 label: "Latency".into(),
                 numeric: true,
             },
+            TableColumn {
+                key: "rps".into(),
+                label: "RPS".into(),
+                numeric: true,
+            },
+            TableColumn {
+                key: "err".into(),
+                label: "Error %".into(),
+                numeric: true,
+            },
         ],
         rows,
         empty_message: Some(if filter_active {
@@ -4848,16 +5710,175 @@ fn build_obs_smartscape_table(state: &ConsoleState) -> TableGrid {
     }
 }
 
+fn build_obs_smartscape_edges_table(state: &ConsoleState) -> Option<TableGrid> {
+    let edges = &state.client.view()?.observe.smartscape_edges;
+    if edges.is_empty() {
+        return None;
+    }
+    let rows = edges
+        .iter()
+        .filter(|e| {
+            let hay = format!("{} {} {}", e.from_id, e.to_id, e.protocol);
+            service_filter_matches(&state.filter_query, &hay)
+        })
+        .map(|e| TableRow {
+            id: format!("edge-{}-{}", e.from_id, e.to_id),
+            tone: if e.error_rate_bp > 100 {
+                SemanticTone::Fail
+            } else {
+                SemanticTone::Info
+            },
+            cells: vec![
+                TableCell {
+                    text: e.from_id.clone(),
+                    tone: SemanticTone::Info,
+                    signal: None,
+                    mono: true,
+                    action: None,
+                },
+                TableCell {
+                    text: e.to_id.clone(),
+                    tone: SemanticTone::Info,
+                    signal: None,
+                    mono: true,
+                    action: None,
+                },
+                TableCell {
+                    text: e.protocol.clone(),
+                    tone: SemanticTone::Neutral,
+                    signal: None,
+                    mono: true,
+                    action: None,
+                },
+                TableCell {
+                    text: format!("{} rps", e.call_rate_rps),
+                    tone: SemanticTone::Neutral,
+                    signal: None,
+                    mono: true,
+                    action: None,
+                },
+                TableCell {
+                    text: format!("{}ms", e.p95_ms),
+                    tone: SemanticTone::Neutral,
+                    signal: None,
+                    mono: true,
+                    action: None,
+                },
+            ],
+            row_action: None,
+        })
+        .collect();
+    Some(TableGrid {
+        id: "obs-smartscape-edges-table".into(),
+        title: "Service Call Edges".into(),
+        columns: vec![
+            TableColumn {
+                key: "from".into(),
+                label: "From".into(),
+                numeric: false,
+            },
+            TableColumn {
+                key: "to".into(),
+                label: "To".into(),
+                numeric: false,
+            },
+            TableColumn {
+                key: "proto".into(),
+                label: "Protocol".into(),
+                numeric: false,
+            },
+            TableColumn {
+                key: "rps".into(),
+                label: "Rate".into(),
+                numeric: true,
+            },
+            TableColumn {
+                key: "p95".into(),
+                label: "p95".into(),
+                numeric: true,
+            },
+        ],
+        rows,
+        empty_message: Some(copy::NO_FILTER_MATCHES.into()),
+        pagination: None,
+    })
+}
+
 fn build_obs_datastore_kv(state: &ConsoleState) -> KeyValueList {
     let ds = state.client.view().map(|v| &v.observe.store);
-    let mut entries = vec![KeyValueEntry {
-        key: "Hot DuckDB Rows".into(),
-        value: ds.map_or(0, |s| s.hot_duckdb_rows).to_string(),
-        detail: None,
-        tone: SemanticTone::Pass,
-        mono: true,
-        action: None,
-    }];
+    let mut entries = vec![
+        KeyValueEntry {
+            key: "Hot DuckDB Rows".into(),
+            value: ds.map_or(0, |s| s.hot_duckdb_rows).to_string(),
+            detail: None,
+            tone: SemanticTone::Pass,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Hot DuckDB Bytes".into(),
+            value: ds.map_or(0, |s| s.hot_duckdb_bytes).to_string(),
+            detail: None,
+            tone: SemanticTone::Info,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Cold Parquet Partitions".into(),
+            value: ds.map_or(0, |s| s.cold_parquet_partitions).to_string(),
+            detail: None,
+            tone: SemanticTone::Info,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Cold Parquet Rows".into(),
+            value: ds.map_or(0, |s| s.cold_parquet_rows).to_string(),
+            detail: None,
+            tone: SemanticTone::Neutral,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Cold Parquet Bytes".into(),
+            value: ds.map_or(0, |s| s.cold_parquet_bytes).to_string(),
+            detail: None,
+            tone: SemanticTone::Neutral,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Zstd Ratio".into(),
+            value: format!(
+                "{:.2}x",
+                f64::from(ds.map_or(0, |s| s.zstd_compression_bp)) / 100.0
+            ),
+            detail: None,
+            tone: SemanticTone::Pass,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Retention Days".into(),
+            value: ds.map_or(0, |s| s.retention_days).to_string(),
+            detail: None,
+            tone: SemanticTone::Neutral,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Oldest Watermark".into(),
+            value: ds
+                .map(|s| s.oldest_watermark_iso.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("—")
+                .into(),
+            detail: None,
+            tone: SemanticTone::Neutral,
+            mono: true,
+            action: None,
+        },
+    ];
     retain_matching_kv(&mut entries, &state.filter_query);
     KeyValueList {
         id: "obs-datastore-kv".into(),
@@ -4904,6 +5925,31 @@ fn obs_ingress_row(r: &mu_console_protocol::dto::IngressRouteDto) -> TableRow {
                 mono: true,
                 action: None,
             },
+            TableCell {
+                text: format!(
+                    "{:.1} rps · {:.0}ms · {:.2}%",
+                    r.request_rate_rps, r.p95_latency_ms, r.error_rate_pct
+                ),
+                tone,
+                signal: None,
+                mono: true,
+                action: None,
+            },
+            TableCell {
+                text: format!(
+                    "{} · {} req",
+                    if r.auth_required { "auth" } else { "public" },
+                    r.request_count
+                ),
+                tone: if r.auth_required {
+                    SemanticTone::Pass
+                } else {
+                    SemanticTone::Info
+                },
+                signal: None,
+                mono: true,
+                action: None,
+            },
         ],
         row_action: None,
     }
@@ -4931,18 +5977,60 @@ fn build_obs_ingress_components(state: &ConsoleState, mut sec: SceneSection) -> 
         .unwrap_or_default();
     let rows: Vec<TableRow> = filtered_routes.into_iter().map(obs_ingress_row).collect();
     let filter_active = !state.filter_query.trim().is_empty() || selected_svc.is_some();
+    let mut kv_entries = vec![KeyValueEntry {
+        key: "Routes".into(),
+        value: rows.len().to_string(),
+        detail: None,
+        tone: SemanticTone::Info,
+        mono: true,
+        action: None,
+    }];
+    if let Some(tls) = state
+        .client
+        .view()
+        .and_then(|v| v.observe.tls_health.as_ref())
+    {
+        kv_entries.push(KeyValueEntry {
+            key: "TLS Domain".into(),
+            value: tls.domain.clone(),
+            detail: Some(tls.certificate_issuer.clone()),
+            tone: if tls.days_remaining <= 14 {
+                SemanticTone::Warn
+            } else {
+                SemanticTone::Pass
+            },
+            mono: true,
+            action: None,
+        });
+        kv_entries.push(KeyValueEntry {
+            key: "Cert Expiry".into(),
+            value: format!("{} days", tls.days_remaining),
+            detail: Some(format!(
+                "ALPN: {} · OCSP: {} · mTLS: {}",
+                if tls.alpn_protocols.is_empty() {
+                    "—".into()
+                } else {
+                    tls.alpn_protocols.join(",")
+                },
+                if tls.ocsp_stapling { "on" } else { "off" },
+                if tls.mutual_tls { "on" } else { "off" }
+            )),
+            tone: if tls.days_remaining <= 7 {
+                SemanticTone::Fail
+            } else if tls.days_remaining <= 30 {
+                SemanticTone::Warn
+            } else {
+                SemanticTone::Pass
+            },
+            mono: true,
+            action: None,
+        });
+    }
     sec = sec
         .with_component(SceneComponent::KeyValueList(KeyValueList {
             id: "obs-ingress-kv".into(),
             title: "Ingress & TLS Telemetry".into(),
-            entries: vec![KeyValueEntry {
-                key: "Routes".into(),
-                value: rows.len().to_string(),
-                detail: None,
-                tone: SemanticTone::Info,
-                mono: true,
-                action: None,
-            }],
+            entries: kv_entries,
         }))
         .with_component(SceneComponent::TableGrid(TableGrid {
             id: "obs-ingress-table".into(),
@@ -4968,6 +6056,16 @@ fn build_obs_ingress_components(state: &ConsoleState, mut sec: SceneSection) -> 
                     label: "Upstream".into(),
                     numeric: false,
                 },
+                TableColumn {
+                    key: "metrics".into(),
+                    label: "RPS / p95 / Err".into(),
+                    numeric: true,
+                },
+                TableColumn {
+                    key: "sec".into(),
+                    label: "Auth / Reqs".into(),
+                    numeric: false,
+                },
             ],
             rows,
             empty_message: Some(if filter_active {
@@ -4977,6 +6075,89 @@ fn build_obs_ingress_components(state: &ConsoleState, mut sec: SceneSection) -> 
             }),
             pagination: None,
         }));
+    if let Some(upstreams) = state.client.view().map(|v| &v.observe.ingress_upstreams) {
+        if !upstreams.is_empty() {
+            let up_rows = upstreams
+                .iter()
+                .map(|u| {
+                    let tone = if u.health_state.eq_ignore_ascii_case("healthy") {
+                        SemanticTone::Pass
+                    } else if u.health_state.eq_ignore_ascii_case("degraded") {
+                        SemanticTone::Warn
+                    } else {
+                        SemanticTone::Fail
+                    };
+                    TableRow {
+                        id: format!("ing-up-{}", u.upstream_id),
+                        tone,
+                        cells: vec![
+                            TableCell {
+                                text: u.upstream_id.clone(),
+                                tone: SemanticTone::Info,
+                                signal: None,
+                                mono: true,
+                                action: None,
+                            },
+                            TableCell {
+                                text: u.service_name.clone(),
+                                tone: SemanticTone::Neutral,
+                                signal: None,
+                                mono: true,
+                                action: None,
+                            },
+                            TableCell {
+                                text: u.health_state.clone(),
+                                tone,
+                                signal: None,
+                                mono: true,
+                                action: None,
+                            },
+                            TableCell {
+                                text: format!(
+                                    "{:.1}ms · {:.1}% · {} conns",
+                                    u.latency_ms, u.success_rate_pct, u.active_connections
+                                ),
+                                tone: SemanticTone::Neutral,
+                                signal: None,
+                                mono: true,
+                                action: None,
+                            },
+                        ],
+                        row_action: None,
+                    }
+                })
+                .collect();
+            sec = sec.with_component(SceneComponent::TableGrid(TableGrid {
+                id: "obs-ingress-upstreams-table".into(),
+                title: "Upstream Health".into(),
+                columns: vec![
+                    TableColumn {
+                        key: "id".into(),
+                        label: "Upstream".into(),
+                        numeric: false,
+                    },
+                    TableColumn {
+                        key: "svc".into(),
+                        label: "Service".into(),
+                        numeric: false,
+                    },
+                    TableColumn {
+                        key: "health".into(),
+                        label: "State".into(),
+                        numeric: false,
+                    },
+                    TableColumn {
+                        key: "stats".into(),
+                        label: "Latency / OK / Conns".into(),
+                        numeric: true,
+                    },
+                ],
+                rows: up_rows,
+                empty_message: None,
+                pagination: None,
+            }));
+        }
+    }
     sec
 }
 
@@ -5185,17 +6366,126 @@ fn build_plat_maintenance_section(state: &ConsoleState, auth: &AuthState) -> Sce
         mu_console_protocol::DEFAULT_MAX_ACTIVE_ROLES_HEADER_CHARS,
         |v| v.max_active_roles_header_chars,
     );
-    let mut attributes = vec![KeyValueEntry {
-        key: "Selected Subsystem".into(),
-        value: format!("{:?}", state.platform_form.selected_subsystem),
-        detail: Some(format!("{:?}", state.platform_form.maintenance_mode)),
-        tone: SemanticTone::Info,
-        mono: true,
-        action: None,
-    }];
+    let mut attributes = vec![
+        KeyValueEntry {
+            key: "Selected Subsystem".into(),
+            value: format!("{:?}", state.platform_form.selected_subsystem),
+            detail: Some(format!("{:?}", state.platform_form.maintenance_mode)),
+            tone: SemanticTone::Info,
+            mono: true,
+            action: None,
+        },
+        KeyValueEntry {
+            key: "Auto-Clear TTL".into(),
+            value: state
+                .platform_form
+                .maintenance_auto_clear_secs
+                .map_or_else(|| "manual".into(), |s| format!("{s}s")),
+            detail: None,
+            tone: SemanticTone::Neutral,
+            mono: true,
+            action: None,
+        },
+    ];
     retain_matching_kv(&mut attributes, &state.filter_query);
-    SceneSection::new("sec-platform-maint", "Platform Maintenance").with_component(
-        SceneComponent::PlatformPanel(PlatformPanel {
+    let mode_controls = vec![
+        ActionControl::new(
+            "platform-maint-mode:auto",
+            "Auto",
+            "platform-maint-mode:auto",
+        ),
+        ActionControl::new(
+            "platform-maint-mode:in-maintenance",
+            "Maintenance",
+            "platform-maint-mode:in-maintenance",
+        )
+        .with_tone(SemanticTone::Warn),
+        ActionControl::new(
+            "platform-maint-mode:partial-maintenance",
+            "Partial",
+            "platform-maint-mode:partial-maintenance",
+        )
+        .with_tone(SemanticTone::Warn),
+        ActionControl::new(
+            "platform-maint-mode:offline",
+            "Offline",
+            "platform-maint-mode:offline",
+        )
+        .with_tone(SemanticTone::Fail),
+        ActionControl::new("platform-maint-ttl:300", "5m TTL", "platform-maint-ttl:300"),
+        ActionControl::new(
+            "platform-maint-ttl:1800",
+            "30m TTL",
+            "platform-maint-ttl:1800",
+        ),
+        ActionControl::new("platform-maint-ttl:0", "No TTL", "platform-maint-ttl:0"),
+        ActionControl::new(
+            "platform-maint-apply",
+            "Apply Maintenance Policy",
+            "platform-maint-apply",
+        )
+        .disabled(!can_maint)
+        .with_tone(SemanticTone::Warn),
+    ];
+    let sub_rows: Vec<TableRow> = state
+        .client
+        .view()
+        .map(|v| {
+            v.platform
+                .subsystems
+                .iter()
+                .map(|sub| {
+                    let slug = sub.subsystem.as_str();
+                    TableRow {
+                        id: format!("maint-sub-{slug}"),
+                        tone: match sub.effective_status {
+                            SubsystemStatus::Live => SemanticTone::Pass,
+                            SubsystemStatus::Offline => SemanticTone::Fail,
+                            _ => SemanticTone::Warn,
+                        },
+                        cells: vec![
+                            TableCell {
+                                text: slug.into(),
+                                tone: SemanticTone::Info,
+                                signal: None,
+                                mono: true,
+                                action: None,
+                            },
+                            TableCell {
+                                text: sub.effective_status.as_str().into(),
+                                tone: match sub.effective_status {
+                                    SubsystemStatus::Live => SemanticTone::Pass,
+                                    SubsystemStatus::Offline => SemanticTone::Fail,
+                                    _ => SemanticTone::Warn,
+                                },
+                                signal: None,
+                                mono: true,
+                                action: None,
+                            },
+                            TableCell {
+                                text: sub.summary.clone(),
+                                tone: SemanticTone::Neutral,
+                                signal: None,
+                                mono: false,
+                                action: None,
+                            },
+                        ],
+                        row_action: Some(ActionControl::new(
+                            format!("platform-maint-select:{slug}"),
+                            if state.platform_form.selected_subsystem == sub.subsystem {
+                                "Selected"
+                            } else {
+                                "Select"
+                            },
+                            format!("platform-maint-select:{slug}"),
+                        )),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    SceneSection::new("sec-platform-maint", "Platform Maintenance")
+        .with_component(SceneComponent::PlatformPanel(PlatformPanel {
             id: "plat-maintenance-panel".into(),
             title: "Infrastructure Maintenance & Timers".into(),
             summary: Some(format!(
@@ -5203,15 +6493,32 @@ fn build_plat_maintenance_section(state: &ConsoleState, auth: &AuthState) -> Sce
             )),
             tone: SemanticTone::Info,
             attributes,
-            controls: vec![ActionControl::new(
-                "platform-maint-apply",
-                "Apply Maintenance Policy",
-                "platform-maint-apply",
-            )
-            .disabled(!can_maint)
-            .with_tone(SemanticTone::Warn)],
-        }),
-    )
+            controls: mode_controls,
+        }))
+        .with_component(SceneComponent::TableGrid(TableGrid {
+            id: "plat-maint-subsystems-table".into(),
+            title: "Subsystem Operational States".into(),
+            columns: vec![
+                TableColumn {
+                    key: "sub".into(),
+                    label: "Subsystem".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "state".into(),
+                    label: "Status".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "summary".into(),
+                    label: "Summary".into(),
+                    numeric: false,
+                },
+            ],
+            rows: sub_rows,
+            empty_message: Some("No subsystems reported".into()),
+            pagination: None,
+        }))
 }
 
 fn plat_user_row(
@@ -5243,7 +6550,15 @@ fn plat_user_row(
                 tone: SemanticTone::Pass,
                 signal: None,
                 mono: true,
-                action: None,
+                action: Some(
+                    ActionControl::new(
+                        format!("platform-user-reset-passkeys:{}", u.github_login),
+                        "Reset Keys",
+                        format!("platform-user-reset-passkeys:{}", u.github_login),
+                    )
+                    .disabled(!can_users || u.passkey_count == 0)
+                    .with_tone(SemanticTone::Warn),
+                ),
             },
         ],
         row_action: Some(
@@ -5293,18 +6608,122 @@ fn build_plat_users_section(state: &ConsoleState, auth: &AuthState) -> SceneSect
         sec = sec.with_component(SceneComponent::PlatformPanel(PlatformPanel {
             id: "plat-invite-creator".into(),
             title: "Create One-Time Onboarding Invite".into(),
-            summary: Some(
-                "Invite URLs are minted once and displayed only in the confirmation modal.".into(),
-            ),
+            summary: Some(format!(
+                "TTL: {}h · Invite URLs are minted once and displayed only in the confirmation modal.",
+                state.platform_form.invite_ttl_secs / 3600
+            )),
             tone: SemanticTone::Info,
             attributes: vec![],
-            controls: vec![ActionControl::new(
-                "platform-invite-create",
-                "Create One-Time Invite",
-                "platform-invite-create",
-            )
-            .disabled(!can_invites)
-            .with_tone(SemanticTone::Info)],
+            controls: vec![
+                ActionControl::new("platform-invite-ttl:3600", "1h", "platform-invite-ttl:3600"),
+                ActionControl::new("platform-invite-ttl:86400", "24h", "platform-invite-ttl:86400"),
+                ActionControl::new("platform-invite-ttl:604800", "7d", "platform-invite-ttl:604800"),
+                ActionControl::new(
+                    "platform-invite-create",
+                    "Create One-Time Invite",
+                    "platform-invite-create",
+                )
+                .disabled(!can_invites)
+                .with_tone(SemanticTone::Info),
+            ],
+        }));
+        let invite_rows: Vec<TableRow> = state
+            .client
+            .view()
+            .map(|v| {
+                v.platform
+                    .invites
+                    .iter()
+                    .map(|inv| {
+                        let status = if inv.revoked {
+                            "revoked"
+                        } else if inv.redeemed_by.is_some() {
+                            "redeemed"
+                        } else {
+                            "pending"
+                        };
+                        let tone = if inv.revoked {
+                            SemanticTone::Fail
+                        } else if inv.redeemed_by.is_some() {
+                            SemanticTone::Pass
+                        } else {
+                            SemanticTone::Info
+                        };
+                        TableRow {
+                            id: format!("plat-inv-{}", inv.invite_id),
+                            tone,
+                            cells: vec![
+                                TableCell {
+                                    text: inv.invite_id.clone(),
+                                    tone: SemanticTone::Info,
+                                    signal: None,
+                                    mono: true,
+                                    action: None,
+                                },
+                                TableCell {
+                                    text: inv.granted_role.clone(),
+                                    tone: SemanticTone::Neutral,
+                                    signal: None,
+                                    mono: true,
+                                    action: None,
+                                },
+                                TableCell {
+                                    text: inv.note.clone().unwrap_or_else(|| "—".into()),
+                                    tone: SemanticTone::Neutral,
+                                    signal: None,
+                                    mono: false,
+                                    action: None,
+                                },
+                                TableCell {
+                                    text: status.into(),
+                                    tone,
+                                    signal: None,
+                                    mono: true,
+                                    action: None,
+                                },
+                            ],
+                            row_action: Some(
+                                ActionControl::new(
+                                    format!("platform-invite-revoke:{}", inv.invite_id),
+                                    "Revoke",
+                                    format!("platform-invite-revoke:{}", inv.invite_id),
+                                )
+                                .disabled(!can_invites || inv.revoked || inv.redeemed_by.is_some())
+                                .with_tone(SemanticTone::Fail),
+                            ),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        sec = sec.with_component(SceneComponent::TableGrid(TableGrid {
+            id: "plat-invites-table".into(),
+            title: "Onboarding Invites".into(),
+            columns: vec![
+                TableColumn {
+                    key: "id".into(),
+                    label: "Invite ID".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "role".into(),
+                    label: "Role".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "note".into(),
+                    label: "Note".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "status".into(),
+                    label: "Status".into(),
+                    numeric: false,
+                },
+            ],
+            rows: invite_rows,
+            empty_message: Some("No outstanding invites".into()),
+            pagination: None,
         }));
     }
     if can_view_users {
@@ -5411,8 +6830,42 @@ fn build_plat_roles_section(state: &ConsoleState, auth: &AuthState) -> SceneSect
                 .collect()
         })
         .unwrap_or_default();
-    SceneSection::new("sec-platform-roles", "Roles & Policy Folios").with_component(
-        SceneComponent::TableGrid(TableGrid {
+    let can_folios = auth.has_policy("platform:folios.write");
+    let anon_lock = state
+        .client
+        .view()
+        .is_some_and(|v| v.platform.role_folio_index.anonymous.is_empty());
+    let mut sec = SceneSection::new("sec-platform-roles", "Roles & Policy Folios")
+        .with_component(SceneComponent::PlatformPanel(PlatformPanel {
+            id: "plat-rfi-panel".into(),
+            title: "Anonymous Lockdown & Index Controls".into(),
+            summary: Some(format!(
+                "Anonymous lockdown: {}",
+                if anon_lock {
+                    "ENABLED (fail-closed)"
+                } else {
+                    "disabled (public read allowed)"
+                }
+            )),
+            tone: if anon_lock {
+                SemanticTone::Warn
+            } else {
+                SemanticTone::Pass
+            },
+            attributes: vec![],
+            controls: vec![ActionControl::new(
+                "platform-rfi-toggle-anon",
+                if anon_lock {
+                    "Disable Anonymous Lockdown"
+                } else {
+                    "Enable Anonymous Lockdown"
+                },
+                "platform-rfi-toggle-anon",
+            )
+            .disabled(!can_folios)
+            .with_tone(SemanticTone::Warn)],
+        }))
+        .with_component(SceneComponent::TableGrid(TableGrid {
             id: "plat-roles-table".into(),
             title: "Server-Defined Roles & Folios".into(),
             columns: vec![
@@ -5439,8 +6892,212 @@ fn build_plat_roles_section(state: &ConsoleState, auth: &AuthState) -> SceneSect
                 copy::NO_FILTER_MATCHES.into()
             }),
             pagination: None,
-        }),
-    )
+        }));
+    if let Some(v) = state.client.view() {
+        let folio_rows: Vec<TableRow> = v
+            .platform
+            .folios
+            .iter()
+            .map(|f| TableRow {
+                id: format!("plat-folio-{}", f.id),
+                tone: SemanticTone::Info,
+                cells: vec![
+                    TableCell {
+                        text: f.id.clone(),
+                        tone: SemanticTone::Info,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: f.display_name.clone(),
+                        tone: SemanticTone::Neutral,
+                        signal: None,
+                        mono: false,
+                        action: None,
+                    },
+                    TableCell {
+                        text: format!("{:?}", f.origin),
+                        tone: SemanticTone::Neutral,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: format!("{} policies", f.policies.len()),
+                        tone: SemanticTone::Pass,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                ],
+                row_action: Some(
+                    ActionControl::new(
+                        format!("platform-folio-delete:{}", f.id),
+                        "Delete",
+                        format!("platform-folio-delete:{}", f.id),
+                    )
+                    .disabled(!can_folios)
+                    .with_tone(SemanticTone::Fail),
+                ),
+            })
+            .collect();
+        sec = sec.with_component(SceneComponent::TableGrid(TableGrid {
+            id: "plat-folios-table".into(),
+            title: "Policy Folios".into(),
+            columns: vec![
+                TableColumn {
+                    key: "id".into(),
+                    label: "Folio ID".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "name".into(),
+                    label: "Display Name".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "origin".into(),
+                    label: "Origin".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "count".into(),
+                    label: "Policies".into(),
+                    numeric: true,
+                },
+            ],
+            rows: folio_rows,
+            empty_message: Some("No policy folios defined".into()),
+            pagination: None,
+        }));
+        let binding_rows: Vec<TableRow> = v
+            .platform
+            .role_folio_index
+            .role_folios
+            .iter()
+            .map(|(role_id, folios)| TableRow {
+                id: format!("plat-rfi-{role_id}"),
+                tone: SemanticTone::Neutral,
+                cells: vec![
+                    TableCell {
+                        text: role_id.clone(),
+                        tone: SemanticTone::Info,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                    TableCell {
+                        text: folios.join(", "),
+                        tone: SemanticTone::Neutral,
+                        signal: None,
+                        mono: true,
+                        action: None,
+                    },
+                ],
+                row_action: None,
+            })
+            .collect();
+        sec = sec.with_component(SceneComponent::TableGrid(TableGrid {
+            id: "plat-rfi-table".into(),
+            title: "Role-to-Folio Bindings".into(),
+            columns: vec![
+                TableColumn {
+                    key: "role".into(),
+                    label: "Role".into(),
+                    numeric: false,
+                },
+                TableColumn {
+                    key: "folios".into(),
+                    label: "Granted Folios".into(),
+                    numeric: false,
+                },
+            ],
+            rows: binding_rows,
+            empty_message: Some("No role-folio bindings".into()),
+            pagination: None,
+        }));
+        if !v.platform.recent_activity.is_empty() {
+            let act_rows = v
+                .platform
+                .recent_activity
+                .iter()
+                .take(20)
+                .enumerate()
+                .map(|(idx, a)| TableRow {
+                    id: format!("plat-act-{idx}"),
+                    tone: if a.outcome.eq_ignore_ascii_case("ok")
+                        || a.outcome.eq_ignore_ascii_case("allowed")
+                    {
+                        SemanticTone::Pass
+                    } else {
+                        SemanticTone::Warn
+                    },
+                    cells: vec![
+                        TableCell {
+                            text: a.actor.clone(),
+                            tone: SemanticTone::Info,
+                            signal: None,
+                            mono: true,
+                            action: None,
+                        },
+                        TableCell {
+                            text: a.action.clone(),
+                            tone: SemanticTone::Neutral,
+                            signal: None,
+                            mono: true,
+                            action: None,
+                        },
+                        TableCell {
+                            text: a.target.clone().unwrap_or_else(|| "—".into()),
+                            tone: SemanticTone::Neutral,
+                            signal: None,
+                            mono: true,
+                            action: None,
+                        },
+                        TableCell {
+                            text: a.outcome.clone(),
+                            tone: SemanticTone::Neutral,
+                            signal: None,
+                            mono: true,
+                            action: None,
+                        },
+                    ],
+                    row_action: None,
+                })
+                .collect();
+            sec = sec.with_component(SceneComponent::TableGrid(TableGrid {
+                id: "plat-activity-table".into(),
+                title: "Recent Audit Activity".into(),
+                columns: vec![
+                    TableColumn {
+                        key: "actor".into(),
+                        label: "Actor".into(),
+                        numeric: false,
+                    },
+                    TableColumn {
+                        key: "action".into(),
+                        label: "Action".into(),
+                        numeric: false,
+                    },
+                    TableColumn {
+                        key: "target".into(),
+                        label: "Target".into(),
+                        numeric: false,
+                    },
+                    TableColumn {
+                        key: "outcome".into(),
+                        label: "Outcome".into(),
+                        numeric: false,
+                    },
+                ],
+                rows: act_rows,
+                empty_message: None,
+                pagination: None,
+            }));
+        }
+    }
+    sec
 }
 
 fn selected_ci_job(state: &ConsoleState) -> Option<CiJobSummary> {
@@ -5744,6 +7401,7 @@ mod tests {
                         duration_secs: 15,
                         exit_code: 1,
                         skip_reason: None,
+                        ..CiJobStage::default()
                     }],
                     ..CiJobSummary::default()
                 },
@@ -6095,7 +7753,6 @@ mod tests {
         for sv in [
             SubView::Dashboard(DashboardSubView::Overview),
             SubView::Ci(CiSubView::Scorecards),
-            SubView::Ci(CiSubView::QueueLogs),
             SubView::Ci(CiSubView::WorkerNodes),
             SubView::Ci(CiSubView::SandboxProfiles),
             SubView::Repository(RepositorySubView::Packages),
@@ -6119,6 +7776,7 @@ mod tests {
 
         for sv in [
             SubView::Ci(CiSubView::Trainway),
+            SubView::Ci(CiSubView::QueueLogs),
             SubView::Cd(CdSubView::Runs),
             SubView::Cd(CdSubView::Pipelines),
         ] {
@@ -6166,6 +7824,7 @@ mod tests {
                 duration_secs: 9,
                 exit_code: 1,
                 skip_reason: None,
+                ..CiJobStage::default()
             }],
             raw_log_lines: vec!["SECRET_RAW_BUILD_LOG".into()],
             ..CiJobSummary::default()
@@ -6184,6 +7843,7 @@ mod tests {
                 duration_secs: 0,
                 exit_code: 0,
                 skip_reason: Some(SkipReason::ConditionNotMet),
+                ..CiJobStage::default()
             }],
             ..CiJobSummary::default()
         };
@@ -6263,7 +7923,7 @@ mod tests {
         let SceneComponent::GateChecklist(gc_pk) = &ci_sec.components[2] else {
             panic!("expected GateChecklist");
         };
-        assert_eq!(gc_pk.items[0].detail.as_deref(), Some("9s · exit 1"));
+        assert_eq!(gc_pk.items[0].detail.as_deref(), Some("W0 · 9s · exit 1"));
 
         // 3. Active without access -> Access restricted + Active Roles + dormant elevation / Dashboard / Sign Out.
         let active_no_roles_vm = ViewModel {
@@ -6369,10 +8029,15 @@ mod tests {
             .components
             .iter()
             .any(|c| matches!(c, SceneComponent::LogViewer(_))));
-        let SceneComponent::GateChecklist(gc_q) = &ci_q_sec.components[2] else {
-            panic!("expected GateChecklist");
-        };
-        assert_eq!(gc_q.items[0].detail.as_deref(), Some("9s · exit 1"));
+        let gc_q = ci_q_sec
+            .components
+            .iter()
+            .find_map(|c| match c {
+                SceneComponent::GateChecklist(gc) => Some(gc),
+                _ => None,
+            })
+            .expect("expected GateChecklist");
+        assert_eq!(gc_q.items[0].detail.as_deref(), Some("W0 · 9s · exit 1"));
     }
 
     #[test]
@@ -6472,6 +8137,7 @@ mod tests {
                 max_slots: 1,
                 thread_budget: 4,
                 hardware_target: "x86_64".into(),
+                ..SandboxProfileSummary::default()
             }],
             cd_runs: vec![CdRunDto {
                 run_id: "cd-1".into(),
@@ -6693,25 +8359,40 @@ mod tests {
         // CI queue filter: running vs failed + log line filtering fallback.
         st.activate_target("ci-queue-filter:running");
         let sc_run = build_console_scene(&st, SceneViewport::DESKTOP);
-        let SceneComponent::TableGrid(q_run) = &sc_run.sections[0].components[1] else {
-            panic!("expected ci-queue-table");
-        };
+        let q_run = sc_run.sections[0]
+            .components
+            .iter()
+            .find_map(|c| match c {
+                SceneComponent::TableGrid(t) if t.id == "ci-queue-table" => Some(t),
+                _ => None,
+            })
+            .expect("expected ci-queue-table");
         assert_eq!(q_run.rows.len(), 1);
         assert_eq!(q_run.rows[0].id, "ci-job-1");
 
         st.activate_target("ci-queue-filter:failed");
         st.set_filter_query("feat/y", 10);
         let sc_branch = build_console_scene(&st, SceneViewport::DESKTOP);
-        let SceneComponent::LogViewer(lv_all) = &sc_branch.sections[0].components[3] else {
-            panic!("expected LogViewer for branch filter");
-        };
+        let lv_all = sc_branch.sections[0]
+            .components
+            .iter()
+            .find_map(|c| match c {
+                SceneComponent::LogViewer(lv) => Some(lv),
+                _ => None,
+            })
+            .expect("expected LogViewer for branch filter");
         assert_eq!(lv_all.entries.len(), 2);
 
         st.set_filter_query("alpha", 11);
         let sc_fail = build_console_scene(&st, SceneViewport::DESKTOP);
-        let SceneComponent::LogViewer(lv) = &sc_fail.sections[0].components[3] else {
-            panic!("expected LogViewer");
-        };
+        let lv = sc_fail.sections[0]
+            .components
+            .iter()
+            .find_map(|c| match c {
+                SceneComponent::LogViewer(lv) => Some(lv),
+                _ => None,
+            })
+            .expect("expected LogViewer");
         assert_eq!(lv.entries.len(), 1);
         assert_eq!(lv.entries[0].line_no, Some(2));
 
