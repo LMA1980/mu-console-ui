@@ -843,13 +843,45 @@ fn enrich_wireframe_dialog(svg: String, state: &ConsoleState, vp: SceneViewport)
                 y1 = content_y + 14.0,
                 line = escape_html(&line),
             );
+            let mut row_y = content_y + 22.0;
+            let rm_w = 56.0_f64.min(body_w * 0.35);
+            let lbl_w = (body_w - rm_w - 6.0).max(20.0);
+            for pk in up.profile.passkeys.iter().take(2) {
+                let raw_label = pk
+                    .label
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&pk.credential_id);
+                let fit = wf_fit_label(raw_label, lbl_w, 9.5);
+                let _ = write!(
+                    frag,
+                    r##"<text x="{bx:.2}" y="{ry:.2}" fill="#98a2ad" font-family="MuCRT, monospace" font-size="9.5">{fit}</text>"##,
+                    bx = body_x,
+                    ry = row_y + 12.0,
+                    fit = escape_html(&fit),
+                );
+                let rm_id = format!("profile-passkey-remove:{}", pk.credential_id);
+                write_wf_profile_button(
+                    &mut frag,
+                    &rm_id,
+                    "button",
+                    "Remove",
+                    body_x + body_w - rm_w,
+                    row_y,
+                    rm_w,
+                    18.0,
+                    false,
+                    count <= 1,
+                );
+                row_y += 22.0;
+            }
             write_wf_profile_button(
                 &mut frag,
                 "profile-passkey-add",
                 "button",
                 "Add Passkey",
                 body_x,
-                content_y + 24.0,
+                row_y + 2.0,
                 body_w.min(160.0),
                 22.0,
                 false,

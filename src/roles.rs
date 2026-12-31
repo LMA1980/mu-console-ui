@@ -341,6 +341,7 @@ pub fn redirect_if_lacking_access(auth: &AuthState, route: &mut Route) -> bool {
         submodule: None,
         branch: None,
         job: None,
+        job_str: None,
         trace_id: None,
         filter: None,
     };

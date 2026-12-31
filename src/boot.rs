@@ -49,6 +49,43 @@ thread_local! {
     static POINTER_DOWN_AT_MS: RefCell<Option<u64>> = const { RefCell::new(None) };
     static DEFERRED_REPAINT: Cell<bool> = const { Cell::new(false) };
     static LAST_OBS_SCROLL_TRIGGER: Cell<(u64, u32, usize, i8)> = const { Cell::new((0, 0, 0, 0)) };
+    static DEBOUNCE_TIMER_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn schedule_debounce_if_needed(state: &Rc<RefCell<ConsoleState>>, worker: &Worker) {
+    let needs_tick = {
+        let st = state.borrow();
+        st.pending_select_at_ms.is_some() || st.pending_filter_at_ms.is_some()
+    };
+    if !needs_tick || DEBOUNCE_TIMER_ACTIVE.with(|d| d.replace(true)) {
+        return;
+    }
+    let Some(win) = web_sys::window() else {
+        DEBOUNCE_TIMER_ACTIVE.with(|d| d.set(false));
+        return;
+    };
+    let state_cb = Rc::clone(state);
+    let worker_cb = worker.clone();
+    let cb = Closure::once(move || {
+        DEBOUNCE_TIMER_ACTIVE.with(|d| d.set(false));
+        let cmds = {
+            let mut st = state_cb.borrow_mut();
+            let c = st.tick(now_ms());
+            if !c.is_empty() {
+                sync_browser_state(&mut st);
+            }
+            c
+        };
+        if !cmds.is_empty() {
+            send_all(&worker_cb, &cmds);
+            let st = state_cb.borrow();
+            repaint(&st);
+        }
+        schedule_debounce_if_needed(&state_cb, &worker_cb);
+    });
+    let _ =
+        win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 50);
+    cb.forget();
 }
 
 fn has_active_text_selection(win: &web_sys::Window) -> bool {
@@ -305,6 +342,52 @@ fn obs_log_lines_element(doc: &web_sys::Document) -> Option<Element> {
         .flatten()
 }
 
+fn ci_log_lines_element(doc: &web_sys::Document) -> Option<Element> {
+    doc.query_selector(".mu-log-viewer[data-component-id=\"ci-job-raw-logs\"] .mu-log-lines")
+        .ok()
+        .flatten()
+}
+
+fn capture_ci_log_scroll(doc: &web_sys::Document) -> Option<i32> {
+    ci_log_lines_element(doc).map(|el| el.scroll_top())
+}
+
+fn restore_ci_log_scroll(doc: &web_sys::Document, follow: bool, prev_scroll: Option<i32>) {
+    let Some(el) = ci_log_lines_element(doc) else {
+        return;
+    };
+    if follow {
+        el.set_scroll_top(el.scroll_height().max(0));
+    } else if let Some(top) = prev_scroll {
+        el.set_scroll_top(top.max(0));
+    }
+}
+
+fn copy_invite_url_from_target(doc: &web_sys::Document, target: &Element) -> Option<String> {
+    let url = target
+        .closest("[data-invite-url]")
+        .ok()
+        .flatten()
+        .and_then(|el| el.get_attribute("data-invite-url"))
+        .or_else(|| {
+            doc.query_selector(".mu-invite-secret")
+                .ok()
+                .flatten()
+                .and_then(|el| el.text_content())
+        })?;
+    let trimmed = url.trim().to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let win = web_sys::window()?;
+    let nav = Reflect::get(win.as_ref(), &JsValue::from_str("navigator")).ok()?;
+    let clip = Reflect::get(&nav, &JsValue::from_str("clipboard")).ok()?;
+    let write_fn = Reflect::get(&clip, &JsValue::from_str("writeText")).ok()?;
+    let func = write_fn.dyn_into::<Function>().ok()?;
+    let _ = func.call1(&clip, &JsValue::from_str(&trimmed));
+    Some(trimmed)
+}
+
 fn capture_obs_log_anchor(
     doc: &web_sys::Document,
     st: &ConsoleState,
@@ -494,13 +577,16 @@ fn repaint(st: &ConsoleState) {
                     ScenePatchPlan::NoOp => {}
                     ScenePatchPlan::ReplaceDashboard => {
                         let obs_anchor = capture_obs_log_anchor(&doc, st);
+                        let ci_scroll = capture_ci_log_scroll(&doc);
                         let reset_scroll = st.reset_obs_log_scroll.replace(false);
                         dash.set_inner_html(&rendered);
                         restore_obs_log_anchor(&doc, reset_scroll, obs_anchor);
+                        restore_ci_log_scroll(&doc, st.follow_log, ci_scroll);
                         restore_focus(&doc, focus_snapshot);
                     }
                     ScenePatchPlan::Patch(_) => {
                         let touches_obs = plan_touches_obs_logs(&plan);
+                        let ci_scroll = capture_ci_log_scroll(&doc);
                         let obs_anchor = if touches_obs {
                             capture_obs_log_anchor(&doc, st)
                         } else {
@@ -527,14 +613,17 @@ fn repaint(st: &ConsoleState) {
                         } else if touches_obs {
                             restore_obs_log_anchor(&doc, reset_scroll, obs_anchor);
                         }
+                        restore_ci_log_scroll(&doc, st.follow_log, ci_scroll);
                         restore_focus(&doc, focus_snapshot);
                     }
                 }
             } else {
                 let obs_anchor = capture_obs_log_anchor(&doc, st);
+                let ci_scroll = capture_ci_log_scroll(&doc);
                 let reset_scroll = st.reset_obs_log_scroll.replace(false);
                 dash.set_inner_html(&rendered);
                 restore_obs_log_anchor(&doc, reset_scroll, obs_anchor);
+                restore_ci_log_scroll(&doc, st.follow_log, ci_scroll);
                 restore_focus(&doc, focus_snapshot);
             }
         }
@@ -1648,14 +1737,23 @@ pub fn start() {
                         let mut st = state_for_click.borrow_mut();
                         let now = now_ms();
                         let mut cmds = st.on_explicit_user_activity(now);
-                        let action_cmds = st.on_dom_action(attr, &val, ev.shift_key(), now);
-                        cmds.extend(action_cmds);
+                        if val == "btn-copy-inv" {
+                            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                                if copy_invite_url_from_target(&doc, &target).is_some() {
+                                    st.aria_polite = "Invite URL copied".into();
+                                }
+                            }
+                        } else {
+                            let action_cmds = st.on_dom_action(attr, &val, ev.shift_key(), now);
+                            cmds.extend(action_cmds);
+                        }
                         let req = handle_post_action_effects(&mut st, &cmds);
                         send_all(&worker_for_click, &cmds);
                         sync_browser_state(&mut st);
                         repaint(&st);
                         req
                     };
+                    schedule_debounce_if_needed(&state_for_click, &worker_for_click);
                     if let Some(req) = maybe_webauthn {
                         spawn_webauthn(Rc::clone(&state_for_click), worker_for_click.clone(), req);
                     }
@@ -1760,6 +1858,8 @@ pub fn start() {
                 }
                 sync_browser_state(&mut st);
                 repaint(&st);
+                drop(st);
+                schedule_debounce_if_needed(&state_for_key, &worker_for_key);
             });
             let _ = doc
                 .add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref());
@@ -1806,6 +1906,7 @@ pub fn start() {
         // Wheel pagination on selector bars and data screens.
         {
             let state_for_wheel = Rc::clone(&state);
+            let worker_for_wheel = worker.clone();
             let on_wheel = Closure::<dyn FnMut(WheelEvent)>::new(move |ev: WheelEvent| {
                 let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
                     return;
@@ -1850,6 +1951,8 @@ pub fn start() {
                 }
                 sync_browser_state(&mut st);
                 repaint(&st);
+                drop(st);
+                schedule_debounce_if_needed(&state_for_wheel, &worker_for_wheel);
             });
             let _ =
                 doc.add_event_listener_with_callback("wheel", on_wheel.as_ref().unchecked_ref());
@@ -1981,27 +2084,8 @@ pub fn start() {
         }
     }
 
-    // Periodic 50ms rotary & filter debounce settle timer.
-    {
-        let state_for_rotary = Rc::clone(&state);
-        let worker_for_rotary = worker.clone();
-        let on_rotary_tick = Closure::<dyn FnMut()>::new(move || {
-            let mut st = state_for_rotary.borrow_mut();
-            if st.pending_select_at_ms.is_some() || st.pending_filter_at_ms.is_some() {
-                let cmds = st.tick(now_ms());
-                if !cmds.is_empty() {
-                    send_all(&worker_for_rotary, &cmds);
-                    sync_browser_state(&mut st);
-                    repaint(&st);
-                }
-            }
-        });
-        let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
-            on_rotary_tick.as_ref().unchecked_ref(),
-            50,
-        );
-        on_rotary_tick.forget();
-    }
+    // Event-driven rotary & filter debounce timer (no permanent idle interval).
+    schedule_debounce_if_needed(&state, &worker);
 
     WORKER.with(|slot| *slot.borrow_mut() = Some(worker));
 }
